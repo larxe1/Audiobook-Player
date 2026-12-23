@@ -7,6 +7,8 @@ import {
   PODCAST_CATEGORIES,
   CURATED_PODCAST_DIRECTORY,
   hashFeedUrl,
+  unwrapPodcastTrackingUrl,
+  buildPodcastAudioFallbackUrls,
   searchPodcasts,
   fetchPodcastFeedXml,
   parseItunesDuration,
@@ -496,5 +498,162 @@ test('parsePodcastRssXml and createPodcastBookItem retain > 50 episodes (120 epi
   assert.equal(book.chapters.length, 120);
   assert.equal(book.chapters[0].episodeId, 'ep-guid-120');
   assert.equal(book.chapters[119].episodeId, 'ep-guid-1');
+});
+
+test('unwrapPodcastTrackingUrl and buildPodcastAudioFallbackUrls unwrap chained trackers and order HTTPS fallbacks', () => {
+  const ageOfNapoleonUrl =
+    'https://www.podtrac.com/pts/redirect.mp3/tracking.swap.fm/track/YfZO4tERxneauNcW9Fgn/mgln.ai/e/211/traffic.megaphone.fm/ARML2251722193.mp3';
+  assert.equal(
+    unwrapPodcastTrackingUrl(ageOfNapoleonUrl),
+    'https://traffic.megaphone.fm/ARML2251722193.mp3'
+  );
+  assert.deepEqual(buildPodcastAudioFallbackUrls(ageOfNapoleonUrl), [
+    'https://traffic.megaphone.fm/ARML2251722193.mp3',
+    ageOfNapoleonUrl,
+  ]);
+
+  // Multi-tracker chain covering all supported prefixes
+  const megaChain =
+    'https://dts.podtrac.com/redirect.mp3/pdst.fm/e/chtbl.com/track/AAA11/chrt.fm/track/BBB22/pscrb.fm/rss/p/op3.dev/e,pg=xyz/prfx.byspotify.com/e/claritaspod.com/measure/pfx.vpixl.com/p123/arttrk.com/p/AB99/cdn.show.fm/ep42.mp3?src=rss';
+  assert.equal(unwrapPodcastTrackingUrl(megaChain), 'https://cdn.show.fm/ep42.mp3?src=rss');
+
+  // HTTP tracked URL upgrades both unwrapped & wrapped to HTTPS before falling back to original HTTP
+  const httpTracked = 'http://www.podtrac.com/pts/redirect.m4a/cdn.example.com/ep7.m4a';
+  assert.equal(unwrapPodcastTrackingUrl(httpTracked), 'https://cdn.example.com/ep7.m4a');
+  assert.deepEqual(buildPodcastAudioFallbackUrls(httpTracked), [
+    'https://cdn.example.com/ep7.m4a',
+    'https://www.podtrac.com/pts/redirect.m4a/cdn.example.com/ep7.m4a',
+    httpTracked,
+  ]);
+
+  // Untracked HTTP URL returns trimmed input unchanged from unwrap, and [https, http] from fallback builder
+  assert.equal(unwrapPodcastTrackingUrl('  http://cdn.example.com/raw.mp3  '), 'http://cdn.example.com/raw.mp3');
+  assert.deepEqual(buildPodcastAudioFallbackUrls('http://cdn.example.com/raw.mp3'), [
+    'https://cdn.example.com/raw.mp3',
+    'http://cdn.example.com/raw.mp3',
+  ]);
+  assert.deepEqual(buildPodcastAudioFallbackUrls(''), []);
+});
+
+test('AudioEngine advances podcast fallback URLs on error, ignores AbortError, and reports onError instead of synth when all fail', async () => {
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+
+  class MockAudio {
+    constructor() {
+      this._listeners = new Map();
+      this._src = '';
+      this.srcHistory = [];
+      this.currentTime = 0;
+      this.duration = 1800;
+      this.playbackRate = 1;
+      this.volume = 1;
+      this.muted = false;
+      this.playCalls = 0;
+      this.pauseCalls = 0;
+      this.nextPlayError = null;
+    }
+    get src() {
+      return this._src;
+    }
+    set src(val) {
+      this._src = val;
+      this.srcHistory.push(val);
+    }
+    removeAttribute(name) {
+      if (name === 'src') this._src = '';
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    dispatch(type) {
+      for (const fn of this._listeners.get(type) || []) fn();
+    }
+    async play() {
+      this.playCalls += 1;
+      if (this.nextPlayError) {
+        const err = this.nextPlayError;
+        this.nextPlayError = null;
+        throw err;
+      }
+    }
+    pause() {
+      this.pauseCalls += 1;
+    }
+  }
+
+  globalThis.Audio = MockAudio;
+  globalThis.window = {};
+
+  try {
+    const errors = [];
+    const engine = new AudioEngine({
+      onError: (msg) => errors.push(msg),
+    });
+
+    const wrappedUrl =
+      'https://www.podtrac.com/pts/redirect.mp3/tracking.swap.fm/track/YfZO4tERxneauNcW9Fgn/mgln.ai/e/211/traffic.megaphone.fm/ARML2251722193.mp3';
+    const unwrappedUrl = 'https://traffic.megaphone.fm/ARML2251722193.mp3';
+
+    const podcastBook = {
+      bookKey: 'podcast:age-of-napoleon',
+      title: 'The Age of Napoleon',
+      isPodcast: true,
+      mediaType: 'podcast',
+      chapters: [
+        {
+          index: 0,
+          episodeId: 'ep-1',
+          title: 'Episode 1',
+          audioUrl: wrappedUrl,
+          driveStreamUrl: wrappedUrl,
+          durationSec: 2400,
+        },
+      ],
+    };
+
+    await engine.loadBook(podcastBook);
+    assert.equal(engine.audio.src, unwrappedUrl, 'must try direct unwrapped HTTPS URL first');
+    assert.deepEqual(engine._pendingStreamFallbacks.urls, [unwrappedUrl, wrappedUrl]);
+    assert.equal(engine._pendingStreamFallbacks.nextIndex, 1);
+
+    // AbortError on play() must NOT activate synth or destroy audio.src
+    const abortErr = new Error('The play() request was interrupted');
+    abortErr.name = 'AbortError';
+    engine.audio.nextPlayError = abortErr;
+    await engine.play();
+    assert.equal(engine.usingSynth, false);
+    assert.equal(engine.audio.src, unwrappedUrl);
+    assert.equal(errors.length, 0);
+
+    // First <audio> error advances to wrapped fallback URL without failing
+    engine.audio.dispatch('error');
+    assert.equal(engine.audio.src, wrappedUrl, 'must advance to next fallback candidate on error');
+    assert.equal(engine.usingSynth, false);
+    assert.equal(errors.length, 0);
+
+    // When ALL candidate URLs fail, stop playback, keep usingSynth false, and call onError
+    engine.audio.dispatch('error');
+    assert.equal(engine.playing, false);
+    assert.equal(engine.usingSynth, false, 'real podcast failure must NOT switch to silent synth hum');
+    assert.deepEqual(errors, [
+      'Could not play this episode audio. Check your connection or tap Refresh to update the feed.',
+    ]);
+
+    // Synthetic/demo book with NO media URL still activates synth fallback cleanly
+    await engine.loadBook({
+      bookKey: 'demo:no-media',
+      title: 'Demo Book',
+      totalDurationSec: 300,
+      chapters: [{ index: 0, title: 'Ch 1', startSec: 0, durationSec: 300 }],
+    });
+    assert.equal(engine.usingSynth, true);
+
+    engine.destroy();
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+  }
 });
 

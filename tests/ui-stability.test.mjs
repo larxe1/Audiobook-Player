@@ -447,18 +447,15 @@ test('scroll positions persist across folder toggle and open-detail on Desktop a
     app.render();
 
     const mobileMain = env.rootEl.querySelector('#mobileMainScroll');
-    const mobileJump = env.rootEl.querySelector('#mobileJumpStrip');
     assert.ok(mobileMain);
-    assert.ok(mobileJump);
+    assert.equal(env.rootEl.querySelector('#mobileJumpStrip'), null, 'Duplicate Jump back in strip must be removed');
     mobileMain.scrollTop = 530;
-    mobileJump.scrollLeft = 175;
 
     const mobileFolderBtn = env.rootEl.querySelector('[data-action="toggle-series-folder"]');
     assert.ok(mobileFolderBtn);
     mobileFolderBtn.click();
 
     assert.equal(env.rootEl.querySelector('#mobileMainScroll').scrollTop, 530, 'Mobile #mobileMainScroll scrollTop must persist after folder toggle');
-    assert.equal(env.rootEl.querySelector('#mobileJumpStrip').scrollLeft, 175, 'Mobile #mobileJumpStrip scrollLeft must persist');
 
     // Open mobile sheet, scroll it, then re-render: scroll persists and no-enter-anim is added
     app.state.mobileSheetOpen = true;
@@ -924,7 +921,7 @@ test('cross-device library merge, Drive folder auto-link, remote-local badge/not
         positionSec: 420,
         isPlaying: true,
         isActivePlayer: true,
-        lastSeenAt: '2026-11-18T14:55:00.000Z'
+        lastSeenAt: new Date().toISOString()
       }
     ];
     const registeredCalls = [];
@@ -1472,11 +1469,12 @@ test('podcasts filter chip, + Podcast trigger, Podcast Finder modal stability, s
     assert.ok(liveSearchBtn, 'Must render 1-tap Search in Live Podcasts button when searching under podcasts filter');
     app.state.searchQuery = '';
 
-    // 2. Podcast Finder modal opens with curated/search results, category chips, and preserves DOM identity across background renders
+    // 2. Unified Search modal opens category-free and preserves DOM identity across background renders
     app.state.podcastModal = {
       open: true,
-      query: '',
-      activeCategory: 'trending',
+      query: 'Hard',
+      searchFilter: 'all',
+      activeCategory: '',
       loading: false,
       subscribingId: '',
       error: '',
@@ -1496,13 +1494,24 @@ test('podcasts filter chip, + Podcast trigger, Podcast Finder modal stability, s
 
     const podcastSlot = env.rootEl.querySelector('#appOverlayPodcast');
     const initialPodcastModal = podcastSlot.querySelector('.sheet-modal');
-    assert.ok(initialPodcastModal, 'Podcast Finder modal should mount in #appOverlayPodcast');
-    assert.ok(podcastSlot.querySelector('.modal-backdrop'), 'Podcast Finder modal backdrop must carry modal-backdrop class');
-    assert.ok(podcastSlot.querySelector('.ui-stagger-grid'), 'Podcast Finder results must carry ui-stagger-grid class');
-    assert.ok(podcastSlot.querySelector('[data-action="podcast-search-input"]'), 'Podcast search input must render');
-    assert.ok(
-      podcastSlot.querySelector('[data-action="select-podcast-category"][data-category-id="tech"]'),
-      '1-tap category chips must render'
+    assert.ok(initialPodcastModal, 'Search modal should mount in #appOverlayPodcast');
+    assert.ok(podcastSlot.querySelector('.modal-backdrop'), 'Search modal backdrop must carry modal-backdrop class');
+    assert.ok(podcastSlot.querySelector('.ui-stagger-grid'), 'Search results must carry ui-stagger-grid class');
+    assert.ok(podcastSlot.querySelector('[data-action="podcast-search-input"]'), 'Search input must render');
+    assert.equal(
+      podcastSlot.querySelector('[data-action="select-podcast-category"]'),
+      null,
+      'Category chips must NOT render in Search modal'
+    );
+    assert.equal(
+      podcastSlot.querySelector('[data-action="set-search-filter"]'),
+      null,
+      'Filter pill buttons must NOT render in Search modal'
+    );
+    assert.doesNotMatch(
+      podcastSlot.textContent,
+      /Tech & AI/,
+      'Genre category badges must NOT render on podcast cards'
     );
     const followBtn = podcastSlot.querySelector('[data-action="subscribe-podcast"]');
     assert.ok(followBtn);
@@ -1703,7 +1712,7 @@ test('MultiPlayer rename, True Black default + Pitch/Midnight migration, series 
   }
 });
 
-test('Unified Search modal preserves #podcastSearchInput DOM node in-place on keystrokes and filters All/Audiobooks/Podcasts', () => {
+test('Unified Search modal is category-free, preserves #podcastSearchInput DOM node in-place, and searches audiobooks + followed + live podcasts together', async () => {
   const env = createDomEnv({ innerWidth: 390 });
   let app = null;
   try {
@@ -1713,46 +1722,49 @@ test('Unified Search modal preserves #podcastSearchInput DOM node in-place on ke
     app.guestLocalMode = true;
     app.books = [
       makeBook(1, { title: 'Dune', author: 'Frank Herbert', series: 'Dune' }),
-      makeBook(2, { title: 'Hyperion', author: 'Dan Simmons', series: 'Hyperion' })
+      makeBook(2, { title: 'Hyperion', author: 'Dan Simmons', series: 'Hyperion' }),
+      {
+        bookKey: 'podcast:dune-cast',
+        title: 'Dune Cast',
+        author: 'Pod Host',
+        isPodcast: true,
+        mediaType: 'podcast',
+        sources: ['podcast'],
+        chapters: [{ index: 0, title: 'Episode 1', durationSec: 900 }]
+      }
     ];
-    app.state.podcastModal = {
-      open: true,
-      query: '',
-      searchFilter: 'all',
-      activeCategory: 'trending',
-      loading: false,
-      subscribingId: '',
-      error: '',
-      results: [
-        { id: 'p1', title: 'Tech Talk', author: 'Host', feedUrl: 'https://example.com/rss', genre: 'Tech' }
-      ]
-    };
-    app.render();
 
+    // Opening with empty query does NOT auto-fetch trending podcasts and shows empty prompt
+    await app.openSearchModal('');
     const podcastSlot = env.rootEl.querySelector('#appOverlayPodcast');
     const initialInput = podcastSlot.querySelector('#podcastSearchInput');
     assert.ok(initialInput, '#podcastSearchInput must mount');
+    assert.equal(app.state.podcastModal.loading, false, 'Empty search must not auto-fetch trending podcasts');
+    assert.equal(app.state.podcastModal.results.length, 0);
+    assert.equal(podcastSlot.querySelector('[data-action="select-podcast-category"]'), null, 'Zero category chips');
+    assert.equal(podcastSlot.querySelector('[data-action="set-search-filter"]'), null, 'Zero filter pills');
+    assert.match(podcastSlot.querySelector('#podcastModalResultsRegion').textContent, /Search your library/i);
 
-    // Update query & loading transition (simulating Android keystroke + async fetch)
+    // Update query & live results (simulating Android keystroke + async fetch)
     app.state.podcastModal.query = 'Dune';
     app.state.podcastModal.loading = true;
+    app.state.podcastModal.results = [
+      { id: 'p1', title: 'Dune Live Talk', author: 'Host', feedUrl: 'https://example.com/dune-rss', genre: 'Sci-Fi' }
+    ];
     app.render();
     assert.equal(
       podcastSlot.querySelector('#podcastSearchInput'),
       initialInput,
       '#podcastSearchInput DOM node MUST stay identical on keystroke render (zero keyboard blur/pop-in)'
     );
-
-    // Switch filter to Audiobooks -> shows Dune, hides Podcasts to Follow
-    const abFilterBtn = podcastSlot.querySelector('[data-action="set-search-filter"][data-search-filter="audiobooks"]');
-    assert.ok(abFilterBtn);
-    abFilterBtn.click();
-    assert.equal(app.state.podcastModal.searchFilter, 'audiobooks');
-    assert.equal(podcastSlot.querySelector('#podcastSearchInput'), initialInput);
+    assert.equal(podcastSlot.querySelector('[data-action="select-podcast-category"]'), null);
+    assert.equal(podcastSlot.querySelector('[data-action="set-search-filter"]'), null);
     const regionText = podcastSlot.querySelector('#podcastModalResultsRegion').textContent;
     assert.match(regionText, /Dune/);
+    assert.match(regionText, /Dune Cast/);
+    assert.match(regionText, /Dune Live Talk/);
     assert.doesNotMatch(regionText, /Hyperion/);
-    assert.doesNotMatch(regionText, /Tech Talk/);
+    assert.doesNotMatch(regionText, /Sci-Fi/, 'Genre pill badge must NOT render on live podcast cards');
   } finally {
     app?.destroy?.();
     env.restore();
@@ -1770,6 +1782,7 @@ test('Compact Continue Listening dismissal persists in localStorage across heart
     app1.books = [makeBook(1, { title: 'Dune', author: 'Frank Herbert' })];
     const bookKey = app1.books[0].bookKey;
 
+    const nowMs = Date.now();
     const makeRemoteDevice = (posSec, iso) => [
       {
         deviceId: 'dev_pc',
@@ -1783,7 +1796,7 @@ test('Compact Continue Listening dismissal persists in localStorage across heart
       }
     ];
 
-    app1._updateDevicesAndPrompt(makeRemoteDevice(120, '2026-11-22T01:00:00Z'));
+    app1._updateDevicesAndPrompt(makeRemoteDevice(120, new Date(nowMs - 5000).toISOString()));
     app1.render();
     assert.ok(env1.rootEl.querySelector('.continue-device-card'));
 
@@ -1793,7 +1806,7 @@ test('Compact Continue Listening dismissal persists in localStorage across heart
     assert.ok(globalThis.localStorage.getItem('multiplayer_dismissed_continue_v1'));
 
     // Subsequent 14-second heartbeat with updated positionSec & lastSeenAt MUST NOT reopen banner
-    app1._updateDevicesAndPrompt(makeRemoteDevice(134, '2026-11-22T01:00:14Z'));
+    app1._updateDevicesAndPrompt(makeRemoteDevice(134, new Date(nowMs - 2000).toISOString()));
     assert.equal(app1.state.remotePlaybackPrompt, null, 'Heartbeat must not reopen dismissed Continue banner');
 
     // Fresh app instance (simulating reload) MUST still stay dismissed for same device+book
@@ -1803,7 +1816,7 @@ test('Compact Continue Listening dismissal persists in localStorage across heart
     app2.guestLocalMode = true;
     app2.syncService.deviceId = 'dev_android';
     app2.books = [makeBook(1, { title: 'Dune', author: 'Frank Herbert' }), makeBook(2, { title: 'Dune Messiah', author: 'Frank Herbert' })];
-    app2._updateDevicesAndPrompt(makeRemoteDevice(180, '2026-11-22T01:01:00Z'));
+    app2._updateDevicesAndPrompt(makeRemoteDevice(180, new Date(nowMs - 1000).toISOString()));
     assert.equal(app2.state.remotePlaybackPrompt, null, 'Reload must remember dismissed Continue banner');
 
     // Switching remote device to a DIFFERENT book re-shows banner
@@ -1816,7 +1829,7 @@ test('Compact Continue Listening dismissal persists in localStorage across heart
         positionSec: 15,
         isPlaying: true,
         isActivePlayer: true,
-        lastSeenAt: '2026-11-22T01:02:00Z'
+        lastSeenAt: new Date(nowMs).toISOString()
       }
     ]);
     assert.equal(app2.state.remotePlaybackPrompt?.bookKey, app2.books[1].bookKey);
@@ -2610,6 +2623,409 @@ test('Desktop Now Playing panel, transport bar, and Android mobile mini-player d
     assert.equal(dockIdle.classList.contains('absolute'), false);
     assert.equal(dockIdle.classList.contains('bottom-3'), false);
   } finally {
+    app?.destroy?.();
+    env.restore();
+  }
+});
+
+test('Top-left MultiPlayer go-home closes overlays/detail/sheets on both Mobile and Desktop', () => {
+  const env = createDomEnv({ innerWidth: 390 });
+  let app = null;
+  try {
+    app = new AudiobookApp(env.rootEl);
+    app._enrichSingleBookInBackground = async () => {};
+    app._runBackgroundMetadataEnrichment = async () => {};
+    app.guestLocalMode = true;
+    const book = makeBook(1, { title: 'Dune', author: 'Frank Herbert', series: '' });
+    app.books = [book];
+    app.state.activeBookKey = book.bookKey;
+
+    // Mobile: open detail, sheet, and modals -> click go-home
+    app.state.mobileDetailBookKey = book.bookKey;
+    app.state.detailBookKey = book.bookKey;
+    app.state.mobileSheetOpen = true;
+    app.state.profileOpen = true;
+    app.state.settingsModalOpen = true;
+    app.state.devicesModalOpen = true;
+    app.state.coverModal.open = true;
+    app.state.driveModal.open = true;
+    app.state.podcastModal.open = true;
+    app.state.contextMenu = { targetType: 'audiobook', bookKey: book.bookKey, title: 'Dune' };
+    app.render();
+
+    const mobileBrandBtn = env.rootEl.querySelector('#appMainLayer')?.querySelector('[data-action="go-home"]');
+    assert.ok(mobileBrandBtn, 'Mobile top-left MultiPlayer must be a go-home button');
+    mobileBrandBtn.click();
+    assert.equal(app.state.mobileSheetOpen, false);
+    assert.equal(app.state.mobileDetailBookKey, null);
+    assert.equal(app.state.detailBookKey, null);
+    assert.equal(app.state.desktopView, 'home');
+    assert.equal(app.state.profileOpen, false);
+    assert.equal(app.state.settingsModalOpen, false);
+    assert.equal(app.state.devicesModalOpen, false);
+    assert.equal(app.state.contextMenu, null);
+    assert.equal(app.state.coverModal.open, false);
+    assert.equal(app.state.driveModal.open, false);
+    assert.equal(app.state.podcastModal.open, false);
+
+    // Desktop: open detail & modals -> click go-home
+    env.mockWindow.innerWidth = 1280;
+    app.state.desktopView = 'detail';
+    app.state.detailBookKey = book.bookKey;
+    app.state.settingsModalOpen = true;
+    app.render();
+
+    const desktopBrandBtn = env.rootEl.querySelector('#appMainLayer')?.querySelector('[data-action="go-home"]');
+    assert.ok(desktopBrandBtn, 'Desktop top-left MultiPlayer must be a go-home button');
+    desktopBrandBtn.click();
+    assert.equal(app.state.desktopView, 'home');
+    assert.equal(app.state.detailBookKey, null);
+    assert.equal(app.state.settingsModalOpen, false);
+  } finally {
+    app?.destroy?.();
+    env.restore();
+  }
+});
+
+test('Mobile detail view keeps #mobileMiniPlayerDock visible, does not interrupt playback, and toggles cleanly with #mobileSheetScroll; Desktop transport title opens Detail + right panel', () => {
+  const env = createDomEnv({ innerWidth: 390 });
+  let app = null;
+  try {
+    app = new AudiobookApp(env.rootEl);
+    app._enrichSingleBookInBackground = async () => {};
+    app._runBackgroundMetadataEnrichment = async () => {};
+    app.guestLocalMode = true;
+    const b1 = makeBook(1, { title: 'Playing Book', author: 'Auth One', series: '' });
+    const b2 = {
+      bookKey: 'podcast:show-b2',
+      title: 'Browse Show',
+      author: 'Host Two',
+      isPodcast: true,
+      mediaType: 'podcast',
+      sources: ['podcast'],
+      chapters: [
+        { index: 0, episodeId: 'ep-1', title: 'Ep 1', durationSec: 600 },
+        { index: 1, episodeId: 'ep-2', title: 'Ep 2', durationSec: 600 }
+      ]
+    };
+    app.books = [b1, b2];
+    app.state.activeBookKey = b1.bookKey;
+    app.state.snapshot = { ...app.state.snapshot, playing: true };
+    let selectCalls = 0;
+    app.selectBook = async () => {
+      selectCalls += 1;
+    };
+    app.render();
+
+    // Tapping Browse Show (on Podcasts tab) opens #mobileDetailView while keeping #mobileMiniPlayerDock visible and NOT interrupting Playing Book
+    app.state.filterSource = 'podcasts';
+    app.render();
+    const b2DetailBtn = env.rootEl
+      .querySelectorAll('[data-action="open-detail"]')
+      .find((el) => el.dataset.book === b2.bookKey);
+    assert.ok(b2DetailBtn, 'Mobile card thumbnail/title must have open-detail');
+    assert.ok(
+      env.rootEl.querySelectorAll('[data-action="play-book"]').some((el) => el.dataset.book === b2.bookKey),
+      'Mobile card must keep dedicated play-book button'
+    );
+    b2DetailBtn.click();
+
+    assert.equal(selectCalls, 0, 'Opening detail on Mobile must NOT stop or switch active playback');
+    assert.equal(app.state.activeBookKey, b1.bookKey);
+    assert.equal(app.state.mobileSheetOpen, false);
+    assert.equal(app.state.mobileDetailBookKey, b2.bookKey);
+    assert.ok(env.rootEl.querySelector('#mobileDetailView'), '#mobileDetailView must render inside #mobileMainScroll');
+    assert.ok(env.rootEl.querySelector('#mobileMiniPlayerDock'), '#mobileMiniPlayerDock MUST stay visible while #mobileDetailView is open');
+    assert.equal(env.rootEl.querySelector('#mobileSheetScroll'), null);
+
+    // Back press closes mobileDetailBookKey first
+    assert.equal(app.handleBackPress(), true);
+    assert.equal(app.state.mobileDetailBookKey, null);
+    assert.equal(env.rootEl.querySelector('#mobileDetailView'), null);
+
+    // Switch back to Audiobooks tab -> open detail for currently playing book -> clicking title opens Full Player (#mobileSheetScroll)
+    app.state.filterSource = 'audiobooks';
+    app.render();
+    const b1DetailBtn = env.rootEl
+      .querySelectorAll('[data-action="open-detail"]')
+      .find((el) => el.dataset.book === b1.bookKey);
+    b1DetailBtn.click();
+    assert.ok(env.rootEl.querySelector('#mobileDetailView'));
+    const openPlayerBtn = env.rootEl
+      .querySelector('#mobileDetailView')
+      ?.querySelector('[data-action="open-mobile-sheet"]');
+    assert.ok(openPlayerBtn, 'Active item detail must offer Open Player / title click to #mobileSheetScroll');
+    openPlayerBtn.click();
+    assert.equal(app.state.mobileSheetOpen, true);
+    assert.ok(env.rootEl.querySelector('#mobileSheetScroll'));
+
+    // Inside #mobileSheetScroll, clicking the title opens #mobileDetailView with mini-player visible
+    const sheetTitleBtn = env.rootEl
+      .querySelector('#mobileSheetScroll')
+      ?.querySelector('[data-action="open-detail"]');
+    assert.ok(sheetTitleBtn, 'Title inside #mobileSheetScroll must trigger open-detail');
+    sheetTitleBtn.click();
+    assert.equal(app.state.mobileSheetOpen, false);
+    assert.equal(app.state.mobileDetailBookKey, b1.bookKey);
+    assert.ok(env.rootEl.querySelector('#mobileDetailView'));
+    assert.ok(env.rootEl.querySelector('#mobileMiniPlayerDock'));
+
+    // Tapping Podcasts/Audiobooks filter chip while #mobileDetailView is open clears mobileDetailBookKey and switches tab
+    const podcastsChip = env.rootEl.querySelector('[data-action="set-filter"][data-filter="podcasts"]');
+    assert.ok(podcastsChip);
+    podcastsChip.click();
+    assert.equal(app.state.filterSource, 'podcasts');
+    assert.equal(app.state.mobileDetailBookKey, null, 'set-filter must close #mobileDetailView on mobile');
+    assert.equal(env.rootEl.querySelector('#mobileDetailView'), null);
+
+    // Desktop transport title -> open-now-playing opens Detail + sets rightPanelOpen = true
+    env.mockWindow.innerWidth = 1280;
+    app.state.desktopView = 'home';
+    app.state.rightPanelOpen = false;
+    app.render();
+    assert.equal(env.rootEl.querySelector('#desktopNowPlayingPanel'), null);
+    const transportTitleBtn = env.rootEl
+      .querySelector('#desktopTransportBar')
+      ?.querySelector('[data-action="open-now-playing"]');
+    assert.ok(transportTitleBtn, 'Desktop transport bar title must trigger open-now-playing');
+    transportTitleBtn.click();
+    assert.equal(app.state.desktopView, 'detail');
+    assert.equal(app.state.rightPanelOpen, true);
+    assert.ok(env.rootEl.querySelector('#desktopNowPlayingPanel'));
+
+    // Desktop detail title of active book also sets rightPanelOpen = true
+    app.state.rightPanelOpen = false;
+    app.render();
+    const detailTitleBtn = env.rootEl
+      .querySelector('#desktopMainScroll')
+      ?.querySelector('[data-action="open-now-playing"]');
+    assert.ok(detailTitleBtn);
+    detailTitleBtn.click();
+    assert.equal(app.state.rightPanelOpen, true);
+  } finally {
+    app?.destroy?.();
+    env.restore();
+  }
+});
+
+test('Zero-redundancy homepage removes Jump back in and Quick-Resume grid on both Mobile and Desktop', () => {
+  const env = createDomEnv({ innerWidth: 1280 });
+  let app = null;
+  try {
+    app = new AudiobookApp(env.rootEl);
+    app._enrichSingleBookInBackground = async () => {};
+    app._runBackgroundMetadataEnrichment = async () => {};
+    app.guestLocalMode = true;
+    app.books = [
+      makeBook(1, { title: 'Unique Alpha', author: 'Auth A', series: '' }),
+      makeBook(2, { title: 'Unique Beta', author: 'Auth B', series: '' }),
+      makeBook(3, { title: 'Unique Gamma', author: 'Auth C', series: '' })
+    ];
+    app.state.activeBookKey = app.books[0].bookKey;
+
+    // Desktop
+    app.render();
+    const deskHome = env.rootEl.querySelector('#desktopMainScroll');
+    assert.doesNotMatch(deskHome.textContent, /Jump back in/i);
+    assert.equal((deskHome.textContent.match(/Unique Alpha/g) || []).length, 1, 'Book must appear ONCE on Desktop homepage');
+
+    // Mobile
+    env.mockWindow.innerWidth = 390;
+    app.render();
+    const mobHome = env.rootEl.querySelector('#mobileMainScroll');
+    assert.doesNotMatch(mobHome.textContent, /Jump back in/i);
+    assert.equal(env.rootEl.querySelector('#mobileJumpStrip'), null);
+    assert.equal((mobHome.textContent.match(/Unique Alpha/g) || []).length, 1, 'Book must appear ONCE on Mobile homepage');
+  } finally {
+    app?.destroy?.();
+    env.restore();
+  }
+});
+
+test('Continue from <Device> only appears for live remote devices within 2-minute TTL', () => {
+  const env = createDomEnv({ innerWidth: 390 });
+  let app = null;
+  try {
+    app = new AudiobookApp(env.rootEl);
+    app.guestLocalMode = true;
+    app.syncService.deviceId = 'dev_android';
+    app.books = [makeBook(1, { title: 'Dune', author: 'Frank Herbert' })];
+    const bookKey = app.books[0].bookKey;
+
+    // Stale (> 2 minutes old) even if isActivePlayer: true -> MUST NOT show
+    app._updateDevicesAndPrompt([
+      {
+        deviceId: 'dev_pc',
+        deviceName: 'Windows PC',
+        currentBookKey: bookKey,
+        currentBookTitle: 'Dune',
+        positionSec: 120,
+        isPlaying: true,
+        isActivePlayer: true,
+        lastSeenAt: new Date(Date.now() - 3 * 60 * 1000).toISOString()
+      }
+    ]);
+    assert.equal(app.state.remotePlaybackPrompt, null, 'Stale device (>2 min) must NOT show Continue card');
+    app.render();
+    assert.equal(env.rootEl.querySelector('.continue-device-card'), null);
+
+    // Closed / inactive (isActivePlayer: false && isPlaying: false) even if fresh -> MUST NOT show
+    app._updateDevicesAndPrompt([
+      {
+        deviceId: 'dev_pc',
+        deviceName: 'Windows PC',
+        currentBookKey: bookKey,
+        currentBookTitle: 'Dune',
+        positionSec: 120,
+        isPlaying: false,
+        isActivePlayer: false,
+        lastSeenAt: new Date().toISOString()
+      }
+    ]);
+    assert.equal(app.state.remotePlaybackPrompt, null, 'Inactive closed device must NOT show Continue card');
+
+    // Live device (isActivePlayer: true, fresh lastSeenAt) -> MUST show
+    app._updateDevicesAndPrompt([
+      {
+        deviceId: 'dev_pc',
+        deviceName: 'Windows PC',
+        currentBookKey: bookKey,
+        currentBookTitle: 'Dune',
+        positionSec: 120,
+        isPlaying: false,
+        isActivePlayer: true,
+        lastSeenAt: new Date().toISOString()
+      }
+    ]);
+    assert.ok(app.state.remotePlaybackPrompt, 'Live open device within 2 min must show Continue card');
+    app.render();
+    assert.ok(env.rootEl.querySelector('.continue-device-card'));
+  } finally {
+    app?.destroy?.();
+    env.restore();
+  }
+});
+
+test('Google Drive Connect/Reconnect button stays ALWAYS visible in Settings and Drive Sync Modal, and runGoogleDriveSync refreshes expired tokens and retries 401 once', async () => {
+  const env = createDomEnv({ innerWidth: 390 });
+  let app = null;
+  const origFetch = globalThis.fetch;
+  try {
+    app = new AudiobookApp(env.rootEl);
+    app._enrichSingleBookInBackground = async () => {};
+    app._runBackgroundMetadataEnrichment = async () => {};
+    app.guestLocalMode = true;
+    app.books = [makeBook(1, { sources: ['drive'], driveFileId: 'drv-1' })];
+    app.state.activeBookKey = app.books[0].bookKey;
+
+    // 1. Settings modal shows top-level Google Drive card with status + always-visible login-google + Sync Now
+    app.state.settingsModalOpen = true;
+    app.render();
+    const settingsSlot = env.rootEl.querySelector('#appOverlaySettings');
+    assert.ok(settingsSlot.querySelector('[data-drive-status]'), 'Settings must show Drive status badge');
+    assert.ok(settingsSlot.querySelector('[data-action="login-google"]'), 'Settings must always show Connect/Reconnect Google Drive');
+    assert.ok(settingsSlot.querySelector('[data-action="connect-drive"]'), 'Settings must always show Sync Now');
+
+    // 2. Drive Sync modal shows login-google EVEN when totalDriveCount > 0 and a stale token exists, with manual token inside <details>
+    app.state.settingsModalOpen = false;
+    app.state.driveModal = {
+      open: true,
+      folderId: 'folder-xyz',
+      token: 'stale-tok',
+      loading: false,
+      error: ''
+    };
+    app.syncService.getGoogleAccessToken = () => 'stale-tok';
+    app.syncService.isGoogleTokenExpired = () => true;
+    app.render();
+    const driveSlot = env.rootEl.querySelector('#appOverlayDrive');
+    assert.equal(driveSlot.querySelector('[data-drive-status]')?.dataset?.driveStatus, 'expired');
+    const driveLoginBtn = driveSlot.querySelector('[data-action="login-google"]');
+    assert.ok(driveLoginBtn, 'Drive modal MUST always show Reconnect Google even when totalDriveCount > 0');
+    assert.ok(driveSlot.querySelector('[data-action="open-wipe-synced-modal"]'), 'Wipe Synced Files remains separate');
+    assert.ok(driveSlot.querySelector('details'), 'Manual token input must be tucked inside <details>');
+    assert.ok(driveSlot.querySelector('#driveTokenInput'));
+
+    // Clicking login-google forwards forceConsent when needsDriveConsent is true + user email hint
+    let loginOpts = null;
+    app.user = { id: 'u1', email: 'drive.user@gmail.com', name: 'Drive User' };
+    app.syncService.needsDriveConsent = true;
+    app.syncService.signInWithGoogle = async (opts) => {
+      loginOpts = opts;
+      return { ok: false, mode: 'popup' };
+    };
+    driveLoginBtn.click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(loginOpts?.forceConsent, true);
+    assert.equal(loginOpts?.hint, 'drive.user@gmail.com');
+    app.syncService.needsDriveConsent = false;
+
+    // 3. onDriveAuthRequired shows reconnect modal with showRelogin: true, and onDriveTokenExpired calls ensureFreshGoogleToken({ silent: true, force: true })
+    let expiredRefreshOpts = null;
+    app.syncService.ensureFreshGoogleToken = async (opts) => {
+      expiredRefreshOpts = opts;
+      return true;
+    };
+    app.syncService.getGoogleAccessToken = () => 'fresh-from-expired-cb';
+    const cbTok = await app.audioEngine.onDriveTokenExpired?.();
+    assert.equal(expiredRefreshOpts?.silent, true);
+    assert.equal(expiredRefreshOpts?.force, true);
+    assert.equal(cbTok, 'fresh-from-expired-cb');
+
+    app.audioEngine.onDriveAuthRequired?.();
+    assert.equal(app.state.errorModal.open, true);
+    assert.equal(app.state.errorModal.showRelogin, true);
+    assert.match(app.state.errorModal.title, /Google Drive Reconnect Needed/);
+
+    // 4. runGoogleDriveSync proactively refreshes expired token before scanning and retries 401 once
+    let refreshCalls = 0;
+    let currentToken = 'expired-tok';
+    let tokenExpired = true;
+    app.syncService.getGoogleAccessToken = () => currentToken;
+    app.syncService.isGoogleTokenExpired = () => tokenExpired;
+    app.syncService.setGoogleAccessToken = (t) => {
+      currentToken = t;
+    };
+    app.syncService.ensureFreshGoogleToken = async (opts) => {
+      refreshCalls += 1;
+      assert.equal(opts?.force, true);
+      if (refreshCalls === 1) {
+        currentToken = 'fresh-tok-1';
+        tokenExpired = false;
+        return true;
+      }
+      currentToken = 'fresh-tok-2';
+      tokenExpired = false;
+      return true;
+    };
+
+    const usedAuthHeaders = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const auth = init?.headers?.Authorization || init?.headers?.authorization || '';
+      usedAuthHeaders.push(auth);
+      if (auth === 'Bearer fresh-tok-1') {
+        return {
+          ok: false,
+          status: 401,
+          async text() { return 'Unauthorized'; },
+          async json() { return { error: { message: 'Unauthorized' } }; }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() { return JSON.stringify({ files: [] }); },
+        async json() { return { files: [] }; }
+      };
+    };
+
+    app.state.driveModal.loading = false;
+    await app.runGoogleDriveSync('folder-xyz');
+    assert.equal(refreshCalls, 2, 'runGoogleDriveSync must refresh expired token pre-scan AND retry once on 401');
+    assert.ok(usedAuthHeaders.includes('Bearer fresh-tok-1'));
+    assert.ok(usedAuthHeaders.includes('Bearer fresh-tok-2'));
+  } finally {
+    globalThis.fetch = origFetch;
     app?.destroy?.();
     env.restore();
   }

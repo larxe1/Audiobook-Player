@@ -8,6 +8,8 @@
  *    for sample/demo books without an attached physical audio file.
  */
 
+import { buildPodcastAudioFallbackUrls } from '../services/podcast-service.js';
+
 const OFFLINE_DB_NAME = 'audiobook_player_offline_v1';
 const OFFLINE_STORE = 'audio_blobs';
 const STORAGE_VOLUME_KEY = 'audiobook_player_volume_v1';
@@ -44,12 +46,14 @@ export class AudioEngine {
     this.onOfflineChange = options.onOfflineChange || (() => {});
     this.onError = options.onError || (() => {});
     this.onDriveTokenExpired = options.onDriveTokenExpired || null;
+    this.onDriveAuthRequired = options.onDriveAuthRequired || null;
     this.fetchImpl = options.fetchFn || options.fetchImpl || null;
     this._hasCustomFetchFn = Boolean(options.fetchFn || options.fetchImpl);
 
     this._loadSeq = 0;
     this._activeLoadAbortController = null;
     this._pendingDirectDriveFallback = null;
+    this._pendingStreamFallbacks = null;
 
     this.audio = typeof Audio !== 'undefined' ? new Audio() : null;
     if (this.audio) {
@@ -145,8 +149,8 @@ export class AudioEngine {
     this.audio.addEventListener('error', () => {
       if (this.usingSynth || !this.currentBook) return;
       if (this._tryDriveBlobFallbackOnError()) return;
-      // Graceful fallback to Web Audio synthesizer if remote/demo stream fails
-      this._activateSynthFallback();
+      if (this._tryNextStreamFallbackOnError()) return;
+      this._handleUnrecoverableMediaError();
     });
   }
 
@@ -159,9 +163,207 @@ export class AudioEngine {
       url &&
       typeof url === 'string' &&
       url.includes('googleapis.com') &&
-      !url.startsWith('blob:') &&
-      url.includes('access_token=')
+      !url.startsWith('blob:')
     );
+  }
+
+  _getCurrentRawStreamUrl(book = this.currentBook, chapterIndex = this.chapterIndex) {
+    if (!book) return '';
+    const ch = Array.isArray(book.chapters) ? book.chapters[chapterIndex] : null;
+    return String(ch?.audioUrl || ch?.driveStreamUrl || book.driveStreamUrl || '').trim();
+  }
+
+  _failDrivePlayback(book = this.currentBook) {
+    this.playing = false;
+    this.usingSynth = false;
+    this._stopVirtualClock();
+    this._stopSynthTone();
+    if (this.audio) {
+      try {
+        this.audio.pause();
+      } catch {
+        // ignore
+      }
+    }
+    this._emitState();
+    this.onDriveAuthRequired?.(book);
+  }
+
+  _handleUnrecoverableMediaError() {
+    const book = this.currentBook;
+    const rawStreamUrl = this._getCurrentRawStreamUrl(book, this.chapterIndex);
+
+    if (book?.isPodcast && rawStreamUrl) {
+      this.playing = false;
+      this.usingSynth = false;
+      this._stopVirtualClock();
+      this._stopSynthTone();
+      if (this.audio) {
+        try {
+          this.audio.pause();
+        } catch {
+          // ignore
+        }
+      }
+      this._emitState();
+      this.onError(
+        'Could not play this episode audio. Check your connection or tap Refresh to update the feed.'
+      );
+      return;
+    }
+
+    if (rawStreamUrl && rawStreamUrl.includes('googleapis.com')) {
+      this._failDrivePlayback(book);
+      return;
+    }
+
+    if (!rawStreamUrl) {
+      this._activateSynthFallback();
+      if (this.playing) {
+        this._startSynthTone();
+      }
+      this._emitState();
+      return;
+    }
+
+    this.playing = false;
+    this.usingSynth = false;
+    this._stopVirtualClock();
+    this._stopSynthTone();
+    if (this.audio) {
+      try {
+        this.audio.pause();
+      } catch {
+        // ignore
+      }
+    }
+    this._emitState();
+    this.onError('Could not play this audio stream. Check your connection and try again.');
+  }
+
+  _tryNextStreamFallbackOnError({ autoPlay = false } = {}) {
+    const fb = this._pendingStreamFallbacks;
+    if (!fb || fb.loadSeq !== this._loadSeq || fb.signal?.aborted || !this.audio) {
+      return false;
+    }
+    fb.wantAutoPlay = Boolean(fb.wantAutoPlay || autoPlay || this.playing);
+    if (!Array.isArray(fb.urls) || fb.nextIndex >= fb.urls.length) {
+      return false;
+    }
+
+    const nextUrl = fb.urls[fb.nextIndex];
+    fb.nextIndex += 1;
+    if (!nextUrl) {
+      return this._tryNextStreamFallbackOnError({ autoPlay: fb.wantAutoPlay });
+    }
+
+    const savedPos = this.positionSec;
+    this._stopSynthTone();
+    this.usingSynth = false;
+    this.audio.src = nextUrl;
+    this.audio.playbackRate = this.playbackRate;
+    this._applyAudioVolume();
+    try {
+      this.audio.currentTime = savedPos;
+    } catch {
+      // Applied on loadedmetadata
+    }
+
+    if (fb.wantAutoPlay || this.playing) {
+      try {
+        Promise.resolve(this.audio.play()).catch((err) => {
+          if (err?.name === 'AbortError') return;
+          if (fb.loadSeq !== this._loadSeq || fb.signal?.aborted) return;
+          if (!this._tryNextStreamFallbackOnError({ autoPlay: true })) {
+            this._handleUnrecoverableMediaError();
+          }
+        });
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          if (!this._tryNextStreamFallbackOnError({ autoPlay: true })) {
+            this._handleUnrecoverableMediaError();
+          }
+        }
+      }
+    }
+
+    this._emitState();
+    return true;
+  }
+
+  _attachResolvedMediaUrl(mediaUrl, { book, chapterIndex, loadSeq, signal }) {
+    const rawStreamUrl = this._getCurrentRawStreamUrl(book, chapterIndex);
+    this._pendingDirectDriveFallback = null;
+    this._pendingStreamFallbacks = null;
+
+    if (mediaUrl && this.audio) {
+      this.usingSynth = false;
+      if (typeof mediaUrl === 'string' && mediaUrl.startsWith('blob:')) {
+        this.activeObjectUrl = mediaUrl;
+        this.audio.src = mediaUrl;
+      } else if (
+        this._isDirectDriveStreamUrl(mediaUrl) ||
+        (rawStreamUrl && rawStreamUrl.includes('googleapis.com'))
+      ) {
+        const driveBaseUrl = rawStreamUrl || mediaUrl;
+        this._pendingDirectDriveFallback = {
+          streamUrl: driveBaseUrl,
+          book,
+          chapterIndex,
+          loadSeq,
+          signal,
+          tokenRefreshTried: false,
+          directRetryUsed: false,
+          blobFallbackAttempted: false,
+          inFlight: false,
+          wantAutoPlay: false
+        };
+        this.audio.src = mediaUrl;
+      } else if (typeof mediaUrl === 'string' && /^https?:\/\//i.test(mediaUrl)) {
+        const candidates = buildPodcastAudioFallbackUrls(mediaUrl);
+        const initialUrl = candidates[0] || mediaUrl;
+        if (candidates.length > 0) {
+          this._pendingStreamFallbacks = {
+            urls: candidates,
+            nextIndex: 1,
+            loadSeq,
+            signal,
+            wantAutoPlay: false
+          };
+        }
+        this.audio.src = initialUrl;
+      } else {
+        this.audio.src = mediaUrl;
+      }
+
+      this.audio.playbackRate = this.playbackRate;
+      this._applyAudioVolume();
+      try {
+        this.audio.currentTime = this.positionSec;
+      } catch {
+        // Applied on loadedmetadata
+      }
+      return;
+    }
+
+    if (this.audio && rawStreamUrl && rawStreamUrl.includes('googleapis.com')) {
+      this.usingSynth = false;
+      this._pendingDirectDriveFallback = {
+        streamUrl: rawStreamUrl,
+        book,
+        chapterIndex,
+        loadSeq,
+        signal,
+        tokenRefreshTried: false,
+        directRetryUsed: false,
+        blobFallbackAttempted: false,
+        inFlight: false,
+        wantAutoPlay: false
+      };
+      return;
+    }
+
+    this._activateSynthFallback();
   }
 
   async _fetchDriveBlobUrl(streamUrl, token = this.driveAccessToken, signal = undefined) {
@@ -207,14 +409,76 @@ export class AudioEngine {
     if (fb.inFlight) {
       return true;
     }
-    if (fb.attempted) {
-      return false;
+    if (fb.blobFallbackAttempted) {
+      this._failDrivePlayback(fb.book || this.currentBook);
+      return true;
     }
-    fb.attempted = true;
+
     fb.inFlight = true;
     const savedPos = this.positionSec;
+
     void (async () => {
       try {
+        // 1. First call onDriveTokenExpired() once if available
+        if (!fb.tokenRefreshTried && typeof this.onDriveTokenExpired === 'function') {
+          fb.tokenRefreshTried = true;
+          const nextToken = await this.onDriveTokenExpired().catch(() => null);
+          if (fb.loadSeq !== this._loadSeq || fb.signal?.aborted) {
+            return;
+          }
+          if (nextToken) {
+            this.driveAccessToken = nextToken;
+            // 2. Retry direct HTTP Range streaming in browser mode instead of downloading a huge blob
+            if (
+              !this._hasCustomFetchFn &&
+              typeof window !== 'undefined' &&
+              this.audio &&
+              !fb.directRetryUsed
+            ) {
+              fb.directRetryUsed = true;
+              const sep = fb.streamUrl.includes('?') ? '&' : '?';
+              const refreshedUrl = `${fb.streamUrl}${sep}access_token=${encodeURIComponent(nextToken)}`;
+              this._stopSynthTone();
+              this.usingSynth = false;
+              this.audio.src = refreshedUrl;
+              this.audio.playbackRate = this.playbackRate;
+              this._applyAudioVolume();
+              try {
+                this.audio.currentTime = savedPos;
+              } catch {
+                // Applied on loadedmetadata
+              }
+              fb.inFlight = false;
+              if (fb.wantAutoPlay || this.playing) {
+                try {
+                  await this.audio.play();
+                } catch (playErr) {
+                  if (playErr?.name === 'AbortError') return;
+                  if (fb.loadSeq === this._loadSeq && !fb.signal?.aborted) {
+                    this._tryDriveBlobFallbackOnError({ autoPlay: true });
+                  }
+                  return;
+                }
+              }
+              this._emitState();
+              return;
+            }
+          } else if (!this._hasCustomFetchFn) {
+            // 4. Refresh returned null in browser mode: stop playback, no synth, prompt Drive auth
+            fb.blobFallbackAttempted = true;
+            this._failDrivePlayback(fb.book || this.currentBook);
+            return;
+          }
+        }
+
+        // 3. Only attempt _fetchDriveBlobUrl() if direct streaming with a valid token failed
+        //    (or when _hasCustomFetchFn is true for unit tests)
+        fb.blobFallbackAttempted = true;
+        if (!this.driveAccessToken) {
+          this._failDrivePlayback(fb.book || this.currentBook);
+          return;
+        }
+
         const blobUrl = await this._fetchDriveBlobUrl(fb.streamUrl, this.driveAccessToken, fb.signal);
         fb.inFlight = false;
         if (fb.loadSeq !== this._loadSeq || fb.signal?.aborted) {
@@ -242,19 +506,18 @@ export class AudioEngine {
           if (fb.wantAutoPlay || this.playing) {
             try {
               await this.audio.play();
-            } catch {
+            } catch (playErr) {
+              if (playErr?.name === 'AbortError') return;
               if (fb.loadSeq === this._loadSeq && !fb.signal?.aborted) {
-                this._activateSynthFallback();
-                this._startSynthTone();
+                this._failDrivePlayback(fb.book || this.currentBook);
               }
+              return;
             }
           }
           this._emitState();
         } else if (fb.loadSeq === this._loadSeq && !fb.signal?.aborted) {
-          this._activateSynthFallback();
-          if (fb.wantAutoPlay || this.playing) {
-            this._startSynthTone();
-          }
+          // 4. Drive auth/fetch failed: stop playback, no synth hum, call onDriveAuthRequired
+          this._failDrivePlayback(fb.book || this.currentBook);
         }
       } finally {
         fb.inFlight = false;
@@ -489,12 +752,22 @@ export class AudioEngine {
 
     const streamUrl = ch?.audioUrl || ch?.driveStreamUrl || book.driveStreamUrl;
     if (streamUrl) {
-      if (this.driveAccessToken && streamUrl.includes('googleapis.com')) {
-        if (!this._hasCustomFetchFn && typeof window !== 'undefined') {
-          const sep = streamUrl.includes('?') ? '&' : '?';
-          return `${streamUrl}${sep}access_token=${encodeURIComponent(this.driveAccessToken)}`;
+      if (streamUrl.includes('googleapis.com')) {
+        if (!this.driveAccessToken && typeof this.onDriveTokenExpired === 'function') {
+          const refreshed = await this.onDriveTokenExpired().catch(() => null);
+          if (signal?.aborted) return null;
+          if (refreshed) {
+            this.driveAccessToken = refreshed;
+          }
         }
-        return await this._fetchDriveBlobUrl(streamUrl, this.driveAccessToken, signal);
+        if (this.driveAccessToken) {
+          if (!this._hasCustomFetchFn && typeof window !== 'undefined') {
+            const sep = streamUrl.includes('?') ? '&' : '?';
+            return `${streamUrl}${sep}access_token=${encodeURIComponent(this.driveAccessToken)}`;
+          }
+          return await this._fetchDriveBlobUrl(streamUrl, this.driveAccessToken, signal);
+        }
+        return streamUrl;
       } else {
         return streamUrl;
       }
@@ -521,6 +794,7 @@ export class AudioEngine {
       typeof AbortController !== 'undefined' ? new AbortController() : null;
     const signal = this._activeLoadAbortController?.signal;
     this._pendingDirectDriveFallback = null;
+    this._pendingStreamFallbacks = null;
 
     // Stop active playback without emitting stale currentBook state before switching
     this._saveCurrentEpisodeProgress();
@@ -593,37 +867,12 @@ export class AudioEngine {
       return;
     }
 
-    if (mediaUrl && this.audio) {
-      this.usingSynth = false;
-      if (typeof mediaUrl === 'string' && mediaUrl.startsWith('blob:')) {
-        this.activeObjectUrl = mediaUrl;
-      }
-      if (this._isDirectDriveStreamUrl(mediaUrl)) {
-        const rawStreamUrl = activeChapter?.audioUrl || activeChapter?.driveStreamUrl || book.driveStreamUrl;
-        if (rawStreamUrl) {
-          this._pendingDirectDriveFallback = {
-            streamUrl: rawStreamUrl,
-            book,
-            chapterIndex: this.chapterIndex,
-            loadSeq,
-            signal,
-            attempted: false,
-            inFlight: false,
-            wantAutoPlay: false
-          };
-        }
-      }
-      this.audio.src = mediaUrl;
-      this.audio.playbackRate = this.playbackRate;
-      this._applyAudioVolume();
-      try {
-        this.audio.currentTime = this.positionSec;
-      } catch {
-        // Applied on loadedmetadata
-      }
-    } else {
-      this._activateSynthFallback();
-    }
+    this._attachResolvedMediaUrl(mediaUrl, {
+      book,
+      chapterIndex: this.chapterIndex,
+      loadSeq,
+      signal
+    });
 
     this._emitState();
     this.onTimeUpdate(this.getSnapshot());
@@ -779,29 +1028,53 @@ export class AudioEngine {
     if (this.positionSec >= this.durationSec) {
       this.positionSec = 0;
     }
-    this.playing = true;
-    this._startVirtualClock();
 
-    if (this.usingSynth || !this.audio || !this.audio.src) {
-      this.usingSynth = true;
-      this._startSynthTone();
-      this.onStateChange(this.getSnapshot());
+    const rawStreamUrl = this._getCurrentRawStreamUrl(this.currentBook, this.chapterIndex);
+
+    if (this._pendingDirectDriveFallback?.inFlight) {
+      this.playing = true;
+      this._startVirtualClock();
+      this._pendingDirectDriveFallback.wantAutoPlay = true;
       return;
     }
+
+    if (this.usingSynth || !this.audio || !this.audio.src) {
+      if (!this.audio || !rawStreamUrl) {
+        this.playing = true;
+        this._startVirtualClock();
+        this.usingSynth = true;
+        this._startSynthTone();
+        this.onStateChange(this.getSnapshot());
+        return;
+      }
+      if (this._tryDriveBlobFallbackOnError({ autoPlay: true })) {
+        this.playing = true;
+        this._startVirtualClock();
+        return;
+      }
+      this._handleUnrecoverableMediaError();
+      return;
+    }
+
+    this.playing = true;
+    this._startVirtualClock();
 
     try {
       this.audio.playbackRate = this.playbackRate;
       this._applyAudioVolume();
       await this.audio.play();
       this._emitState();
-    } catch {
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        return;
+      }
       if (this._tryDriveBlobFallbackOnError({ autoPlay: true })) {
         return;
       }
-      // Fallback cleanly to synth playback if browser blocks/fails audio element
-      this._activateSynthFallback();
-      this._startSynthTone();
-      this._emitState();
+      if (this._tryNextStreamFallbackOnError({ autoPlay: true })) {
+        return;
+      }
+      this._handleUnrecoverableMediaError();
     }
   }
 
@@ -888,6 +1161,7 @@ export class AudioEngine {
       const signal = this._activeLoadAbortController?.signal;
       if (isSwitchingEpisode) {
         this._pendingDirectDriveFallback = null;
+        this._pendingStreamFallbacks = null;
         this.pause();
         this._revokeObjectUrl();
       }
@@ -931,38 +1205,12 @@ export class AudioEngine {
           }
           return;
         }
-        if (mediaUrl && this.audio) {
-          this.usingSynth = false;
-          if (typeof mediaUrl === 'string' && mediaUrl.startsWith('blob:')) {
-            this.activeObjectUrl = mediaUrl;
-          }
-          if (this._isDirectDriveStreamUrl(mediaUrl)) {
-            const rawStreamUrl =
-              targetChapter?.audioUrl || targetChapter?.driveStreamUrl || this.currentBook?.driveStreamUrl;
-            if (rawStreamUrl) {
-              this._pendingDirectDriveFallback = {
-                streamUrl: rawStreamUrl,
-                book: this.currentBook,
-                chapterIndex: clampedIdx,
-                loadSeq,
-                signal,
-                attempted: false,
-                inFlight: false,
-                wantAutoPlay: false
-              };
-            }
-          }
-          this.audio.src = mediaUrl;
-          this.audio.playbackRate = this.playbackRate;
-          this._applyAudioVolume();
-          try {
-            this.audio.currentTime = this.positionSec;
-          } catch {
-            // Applied on loadedmetadata
-          }
-        } else {
-          this._activateSynthFallback();
-        }
+        this._attachResolvedMediaUrl(mediaUrl, {
+          book: this.currentBook,
+          chapterIndex: clampedIdx,
+          loadSeq,
+          signal
+        });
         if (wasPlaying) {
           await this.play();
           if (loadSeq !== this._loadSeq || signal?.aborted) return;
@@ -1186,23 +1434,29 @@ export class AudioEngine {
     if (ch?.localFile instanceof Blob) {
       blob = ch.localFile;
     } else if (url && fetchFn) {
+      const isDriveUrl = url.includes('googleapis.com');
       const headers =
-        this.driveAccessToken && url.includes('googleapis.com')
+        this.driveAccessToken && isDriveUrl
           ? { Authorization: `Bearer ${this.driveAccessToken}` }
           : undefined;
-      try {
-        const resp = await fetchFn(url, headers ? { headers } : undefined);
-        if (resp?.ok) {
-          blob = await resp.blob();
+      const directCandidates = isDriveUrl ? [url] : buildPodcastAudioFallbackUrls(url);
+      for (const candidateUrl of directCandidates) {
+        try {
+          const resp = await fetchFn(candidateUrl, headers ? { headers } : undefined);
+          if (resp?.ok) {
+            blob = await resp.blob();
+            break;
+          }
+        } catch {
+          blob = null;
         }
-      } catch {
-        blob = null;
       }
 
-      if (!blob && /^https?:\/\//i.test(url) && !url.includes('googleapis.com')) {
+      if (!blob && /^https?:\/\//i.test(url) && !isDriveUrl) {
+        const proxyTarget = directCandidates[0] || url;
         const proxyUrls = [
-          `https://corsproxy.io/?${encodeURIComponent(url)}`,
-          `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`
+          `https://corsproxy.io/?${encodeURIComponent(proxyTarget)}`,
+          `https://api.allorigins.win/raw?url=${encodeURIComponent(proxyTarget)}`
         ];
         for (const proxyUrl of proxyUrls) {
           try {
@@ -1310,6 +1564,7 @@ export class AudioEngine {
       this._activeLoadAbortController = null;
     }
     this._pendingDirectDriveFallback = null;
+    this._pendingStreamFallbacks = null;
     this.pause();
     this._revokeObjectUrl();
     if (this._audioCtx) {

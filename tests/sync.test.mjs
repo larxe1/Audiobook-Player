@@ -2507,3 +2507,281 @@ test('Podcast totalListeningSec and progressResetAt survive sync, feed refresh, 
   assert.equal(dedupedPostWithLast[0].chapterIndex, 2);
   assert.equal(dedupedPostWithLast[0].positionSec, 450);
 });
+
+test('AudioEngine Drive always-on streaming: proactive refresh, direct Range retry without blob download, and onDriveAuthRequired when refresh fails', async () => {
+  const prevAudio = globalThis.Audio;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+
+  class MockAudio {
+    constructor() {
+      this._listeners = new Map();
+      this.src = '';
+      this.currentTime = 0;
+      this.duration = 600;
+      this.playbackRate = 1;
+      this.volume = 1;
+      this.muted = false;
+      this.playCalls = 0;
+      this.pauseCalls = 0;
+    }
+    removeAttribute(name) {
+      if (name === 'src') this.src = '';
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+      this._listeners.get(type).add(fn);
+    }
+    dispatch(type) {
+      for (const fn of this._listeners.get(type) || []) fn();
+    }
+    async play() {
+      this.playCalls += 1;
+    }
+    pause() {
+      this.pauseCalls += 1;
+    }
+  }
+
+  globalThis.Audio = MockAudio;
+  globalThis.window = {};
+
+  try {
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        blob: async () => new Blob(['should-not-download'], { type: 'audio/mp4' })
+      };
+    };
+
+    const driveBook = {
+      bookKey: 'drive:big-m4b',
+      title: 'Big M4B Audiobook',
+      totalDurationSec: 36000,
+      driveStreamUrl: 'https://www.googleapis.com/drive/v3/files/big-m4b-id?alt=media',
+      chapters: [
+        {
+          index: 0,
+          title: 'Chapter 1',
+          startSec: 0,
+          driveStreamUrl: 'https://www.googleapis.com/drive/v3/files/big-m4b-id?alt=media'
+        }
+      ]
+    };
+
+    // 1. Proactive onDriveTokenExpired() when driveAccessToken is initially missing
+    let proactiveRefreshCalls = 0;
+    const proactiveEngine = new AudioEngine({
+      onDriveTokenExpired: async () => {
+        proactiveRefreshCalls += 1;
+        return 'ya29.proactive_direct';
+      }
+    });
+    await proactiveEngine.loadBook(driveBook);
+    assert.equal(proactiveRefreshCalls, 1);
+    assert.equal(proactiveEngine.driveAccessToken, 'ya29.proactive_direct');
+    assert.equal(
+      proactiveEngine.audio.src,
+      'https://www.googleapis.com/drive/v3/files/big-m4b-id?alt=media&access_token=ya29.proactive_direct'
+    );
+    assert.equal(fetchCalls, 0, 'proactive direct streaming must NOT download blob via fetch');
+    proactiveEngine.destroy();
+
+    // 2. Direct HTTP Range retry on 401 <audio> error without downloading blob via resp.blob()
+    let refreshCount = 0;
+    const retryEngine = new AudioEngine({
+      onDriveTokenExpired: async () => {
+        refreshCount += 1;
+        return 'ya29.fresh_range_token';
+      }
+    });
+    retryEngine.setDriveAccessToken('ya29.expired_range_token');
+    await retryEngine.loadBook(driveBook);
+    assert.equal(
+      retryEngine.audio.src,
+      'https://www.googleapis.com/drive/v3/files/big-m4b-id?alt=media&access_token=ya29.expired_range_token'
+    );
+    retryEngine.playing = true;
+    retryEngine.audio.dispatch('error');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(refreshCount, 1);
+    assert.equal(retryEngine.driveAccessToken, 'ya29.fresh_range_token');
+    assert.equal(
+      retryEngine.audio.src,
+      'https://www.googleapis.com/drive/v3/files/big-m4b-id?alt=media&access_token=ya29.fresh_range_token'
+    );
+    assert.equal(fetchCalls, 0, '401 recovery in browser mode must retry direct Range URL without blob download');
+    assert.equal(retryEngine.audio.playCalls, 1);
+    retryEngine.destroy();
+
+    // 3. When token is missing and refresh returns null: sets _pendingDirectDriveFallback even without access_token=,
+    //    stops playback without synth hum, and calls onDriveAuthRequired(book)
+    const authRequiredBooks = [];
+    const failEngine = new AudioEngine({
+      onDriveTokenExpired: async () => null,
+      onDriveAuthRequired: (b) => authRequiredBooks.push(b)
+    });
+    await failEngine.loadBook(driveBook);
+    assert.ok(failEngine._pendingDirectDriveFallback, '_pendingDirectDriveFallback must be set even without access_token=');
+    assert.equal(
+      failEngine.audio.src,
+      'https://www.googleapis.com/drive/v3/files/big-m4b-id?alt=media'
+    );
+    failEngine.playing = true;
+    failEngine.audio.dispatch('error');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(failEngine.playing, false);
+    assert.equal(failEngine.usingSynth, false, 'Drive auth failure must NOT activate synth hum');
+    assert.equal(authRequiredBooks.length, 1);
+    assert.equal(authRequiredBooks[0].bookKey, 'drive:big-m4b');
+    failEngine.destroy();
+  } finally {
+    globalThis.Audio = prevAudio;
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('SupabaseSyncService Google Drive connection state, force cooldown bypass, stored-folder silent refresh, and registerDevice keepalive', async () => {
+  const storage = createMemoryStorage();
+  const oauthInvokes = [];
+  let pollMode = 'needs_interactive';
+  const fakeTauriWin = {
+    location: { origin: 'https://tauri.localhost', protocol: 'https:' },
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd, args) => {
+        oauthInvokes.push({ cmd, args });
+        if (cmd === 'desktop_start_google_oauth') {
+          return { status: 'pending', accessToken: null };
+        }
+        if (cmd === 'desktop_poll_google_oauth') {
+          if (pollMode === 'success') {
+            return { status: 'success', accessToken: 'ya29.forced_silent_token' };
+          }
+          return { status: 'needs_interactive', accessToken: null };
+        }
+        return null;
+      }
+    }
+  };
+
+  const restCalls = [];
+  const sync = new SupabaseSyncService({
+    storage,
+    windowObj: fakeTauriWin,
+    navigatorObj: { onLine: true, userAgent: 'Windows NT 10.0' },
+    BroadcastChannelImpl: null,
+    WebSocketImpl: null,
+    deviceId: 'win-keepalive-1',
+    deviceName: 'Windows PC',
+    fetchImpl: async (url, init = {}) => {
+      restCalls.push({
+        url,
+        method: init.method || 'GET',
+        keepalive: init.keepalive,
+        body: init.body ? JSON.parse(init.body) : null
+      });
+      if (url.includes('googleapis.com/oauth2/v3/userinfo')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { sub: 'sub-ka', email: 'email-user@gmail.com', name: 'Email User' };
+          }
+        };
+      }
+      return { ok: true, status: 200, async text() { return '[]'; } };
+    }
+  });
+
+  // Disconnected before sign-in
+  assert.equal(sync.isGoogleDriveConnected(), false);
+  assert.equal(sync.getGoogleDriveConnectionState(), 'disconnected');
+
+  // Email-authenticated user WITHOUT Drive link stays disconnected
+  sync.setSession({
+    access_token: 'supa-jwt-email',
+    auth_mode: 'email',
+    user: { id: 'u-email-1', email: 'email-user@gmail.com' }
+  });
+  assert.equal(sync.isGoogleDriveConnected(), false);
+  assert.equal(sync.getGoogleDriveConnectionState(), 'disconnected');
+
+  // Linking a stored Drive folder marks Drive state as 'expired' (needs token) and enables silent refresh
+  storage.setItem('audiobook_drive_folder_v1', 'folder-abc-123');
+  assert.equal(sync.isGoogleDriveConnected(), false);
+  assert.equal(sync.getGoogleDriveConnectionState(), 'expired');
+
+  // First silent refresh fails -> enters 60s cooldown
+  const firstAttempt = await sync.ensureFreshGoogleToken({ force: false });
+  assert.equal(firstAttempt, false);
+  assert.equal(
+    oauthInvokes.filter((c) => c.cmd === 'desktop_start_google_oauth').length,
+    1,
+    'silent refresh must work for email user with stored Drive folder'
+  );
+
+  // Without force, cooldown skips immediate retry
+  pollMode = 'success';
+  const skippedAttempt = await sync.ensureFreshGoogleToken({ force: false });
+  assert.equal(skippedAttempt, false);
+  assert.equal(oauthInvokes.filter((c) => c.cmd === 'desktop_start_google_oauth').length, 1);
+
+  // With force: true, cooldown is bypassed and silent refresh succeeds!
+  const forcedAttempt = await sync.ensureFreshGoogleToken({ force: true });
+  assert.equal(forcedAttempt, true);
+  assert.equal(oauthInvokes.filter((c) => c.cmd === 'desktop_start_google_oauth').length, 2);
+  assert.equal(sync.isGoogleDriveConnected(), true);
+  assert.equal(sync.getGoogleDriveConnectionState(), 'connected');
+
+  // Even when googleTokenObtainedAt is fresh (Date.now(), e.g., revoked 401 token),
+  // ensureFreshGoogleToken({ force: true }) must still refresh and replace it
+  sync.setGoogleAccessToken('ya29.revoked_but_fresh_ts', { obtainedAt: Date.now() });
+  assert.equal(sync.isGoogleTokenExpired(), false);
+  const forcedFreshRefresh = await sync.ensureFreshGoogleToken({ force: true });
+  assert.equal(forcedFreshRefresh, true);
+  assert.equal(
+    oauthInvokes.filter((c) => c.cmd === 'desktop_start_google_oauth').length,
+    3,
+    'force: true must still run silent refresh even when local obtainedAt is fresh'
+  );
+  assert.equal(sync.getGoogleAccessToken(), 'ya29.forced_silent_token');
+
+  // Token aged past 55m reports 'expired'
+  sync.setGoogleAccessToken('ya29.old_token', { obtainedAt: Date.now() - 56 * 60 * 1000 });
+  assert.equal(sync.isGoogleDriveConnected(), false);
+  assert.equal(sync.getGoogleDriveConnectionState(), 'expired');
+
+  // registerDevice({ keepalive: true }) forwards keepalive: true to fetchImpl with standard columns only
+  restCalls.length = 0;
+  await sync.registerDevice({
+    isPlaying: false,
+    isActivePlayer: false,
+    activeBookKey: 'book-ka',
+    chapterIndex: 2,
+    positionSec: 412,
+    keepalive: true
+  });
+  const devicePost = restCalls.find((c) => c.url.includes('audiobook_devices?on_conflict=user_id,device_id'));
+  assert.ok(devicePost, 'expected POST to audiobook_devices');
+  assert.equal(devicePost.keepalive, true);
+  assert.equal(devicePost.body.is_playing, false);
+  assert.equal(devicePost.body.is_active_player, false);
+  assert.deepEqual(Object.keys(devicePost.body).sort(), [
+    'current_book_key',
+    'current_chapter_index',
+    'current_position_sec',
+    'device_id',
+    'device_name',
+    'is_active_player',
+    'is_playing',
+    'last_seen_at',
+    'platform',
+    'user_id'
+  ]);
+
+  sync.destroy();
+});

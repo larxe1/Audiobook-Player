@@ -1429,7 +1429,7 @@ export class SupabaseSyncService {
     };
   }
 
-  async _rest(path, { method = 'GET', body, headers = {}, _retried = false } = {}) {
+  async _rest(path, { method = 'GET', body, headers = {}, keepalive = false, _retried = false } = {}) {
     if (!this.fetchImpl) {
       throw new Error('fetch implementation is not available');
     }
@@ -1437,7 +1437,8 @@ export class SupabaseSyncService {
     const res = await this.fetchImpl(url, {
       method,
       headers: this._getHeaders(headers),
-      body: body !== undefined ? JSON.stringify(body) : undefined
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...(keepalive ? { keepalive: true } : {})
     });
     if (res.status === 401 && !_retried && this.isAuthenticated()) {
       const prevToken = this.session?.access_token;
@@ -1458,7 +1459,7 @@ export class SupabaseSyncService {
                   row && typeof row === 'object' && row.user_id ? { ...row, user_id: this.session.user.id } : row
                 )
               : body;
-        return this._rest(path, { method, body: retryBody, headers, _retried: true });
+        return this._rest(path, { method, body: retryBody, headers, keepalive, _retried: true });
       }
     }
     if (!res.ok) {
@@ -1492,6 +1493,48 @@ export class SupabaseSyncService {
       ? Math.max(0, Number(bufferMs))
       : 5 * 60 * 1000;
     return Date.now() - obtainedAt > 3600 * 1000 - safeBuffer;
+  }
+
+  _hasStoredDriveFolder() {
+    try {
+      const storedFolderId = this.storage?.getItem?.('audiobook_drive_folder_v1');
+      if (typeof storedFolderId === 'string' && storedFolderId.trim()) {
+        return true;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return Boolean(this._lastDrivePayload?.driveFolder?.folderId);
+  }
+
+  /**
+   * Returns true if a non-expired Google Drive OAuth access token is currently active.
+   * @returns {boolean}
+   */
+  isGoogleDriveConnected() {
+    return Boolean(this.getGoogleAccessToken() && !this.isGoogleTokenExpired());
+  }
+
+  /**
+   * Returns the current Google Drive connection state: `'connected' | 'expired' | 'disconnected'`.
+   * @returns {'connected' | 'expired' | 'disconnected'}
+   */
+  getGoogleDriveConnectionState() {
+    if (this.isGoogleDriveConnected()) {
+      return 'connected';
+    }
+    if (this.getGoogleAccessToken()) {
+      return 'expired';
+    }
+    if (
+      this.needsDriveSyncReauth ||
+      this.needsDriveConsent ||
+      this.session?.auth_mode === 'google_oauth' ||
+      (Boolean(this.session) && this._hasStoredDriveFolder())
+    ) {
+      return 'expired';
+    }
+    return 'disconnected';
   }
 
   /**
@@ -3159,32 +3202,43 @@ export class SupabaseSyncService {
    * Proactively refreshes the 1-hour Google Drive access token across all platforms
    * (Supabase cross-device adoption -> Tauri silent WebView -> Android native silent WebView
    * -> Web/PWA hidden iframe) before expiry (default: 45 minutes) or whenever missing.
-   * @param {{ maxAgeMs?: number, silent?: boolean }} [options]
+   * @param {{ maxAgeMs?: number, silent?: boolean, force?: boolean }} [options]
    * @returns {Promise<boolean>}
    */
-  async ensureFreshGoogleToken({ maxAgeMs = 45 * 60 * 1000, silent = true } = {}) {
+  async ensureFreshGoogleToken({ maxAgeMs = 45 * 60 * 1000, silent = true, force = false } = {}) {
     if (this._isOnline() && !this.needsDriveConsent) {
-      let currentToken = this.getGoogleAccessToken();
+      if (force) {
+        this._lastSilentGoogleRefreshFailAt = 0;
+      }
+      const prevToken = this.getGoogleAccessToken();
+      let currentToken = prevToken;
       let obtainedAt = Number(this.googleTokenObtainedAt || this.session?.googleTokenObtainedAt || 0);
       let isStale =
         this.isGoogleTokenExpired() ||
         (obtainedAt > 0 && Date.now() - obtainedAt >= maxAgeMs);
+      let adoptedDifferentToken = false;
 
-      if ((!currentToken || isStale) && this.isAuthenticated()) {
+      if ((force || !currentToken || isStale) && this.isAuthenticated()) {
         await this._fetchMergedDriveFolderConfig(null).catch(() => null);
         currentToken = this.getGoogleAccessToken();
         obtainedAt = Number(this.googleTokenObtainedAt || this.session?.googleTokenObtainedAt || 0);
         isStale =
           this.isGoogleTokenExpired() ||
           (obtainedAt > 0 && Date.now() - obtainedAt >= maxAgeMs);
+        adoptedDifferentToken = Boolean(
+          currentToken && currentToken !== prevToken && !this.isGoogleTokenExpired()
+        );
       }
 
-      if (
-        (!currentToken || isStale) &&
-        this.session?.auth_mode === 'google_oauth' &&
-        silent !== false
-      ) {
-        await this._trySilentGoogleRefresh().catch(() => false);
+      const hasDriveContext = Boolean(
+        this.session?.auth_mode === 'google_oauth' ||
+          currentToken ||
+          this._hasStoredDriveFolder() ||
+          this.needsDriveSyncReauth
+      );
+      const shouldSilentRefresh = !currentToken || isStale || (force && !adoptedDifferentToken);
+      if (shouldSilentRefresh && hasDriveContext && silent !== false) {
+        await this._trySilentGoogleRefresh({ force }).catch(() => false);
       }
     }
     return Boolean(this.getGoogleAccessToken() && !this.isGoogleTokenExpired());
@@ -3446,18 +3500,21 @@ export class SupabaseSyncService {
    * Deduplicates concurrent calls and applies a 60s cooldown after failed attempts.
    * @returns {Promise<boolean>}
    */
-  async _trySilentGoogleRefresh() {
-    if (
-      !this._isOnline() ||
-      !this.session?.user?.email ||
-      (this.session?.auth_mode !== 'google_oauth' && !this.getGoogleAccessToken())
-    ) {
+  async _trySilentGoogleRefresh({ force = false } = {}) {
+    const hasDriveContext = Boolean(
+      this.session?.auth_mode === 'google_oauth' ||
+        this.getGoogleAccessToken() ||
+        this._hasStoredDriveFolder() ||
+        this.needsDriveSyncReauth
+    );
+    if (!this._isOnline() || !this.session?.user?.email || !hasDriveContext) {
       return false;
     }
     if (this._silentGoogleRefreshInFlight) {
       return this._silentGoogleRefreshInFlight;
     }
     if (
+      !force &&
       this._lastSilentGoogleRefreshFailAt &&
       Date.now() - this._lastSilentGoogleRefreshFailAt < 60_000
     ) {
@@ -3536,7 +3593,12 @@ export class SupabaseSyncService {
   async _driveFetch(url, init = {}) {
     const { _retriedSilentRefresh = false, silent = false, ...fetchInit } = init;
     let token = this.getGoogleAccessToken();
-    if ((!token || this.isGoogleTokenExpired()) && this.session?.auth_mode === 'google_oauth') {
+    const hasDriveContext = Boolean(
+      this.session?.auth_mode === 'google_oauth' ||
+        token ||
+        this._hasStoredDriveFolder()
+    );
+    if ((!token || this.isGoogleTokenExpired()) && hasDriveContext) {
       const refreshed = await this._trySilentGoogleRefresh().catch(() => false);
       if (refreshed) {
         token = this.getGoogleAccessToken();
@@ -4256,6 +4318,7 @@ export class SupabaseSyncService {
     const lastSeenAt = deviceState.lastSeenAt || new Date().toISOString();
     const isPlaying = Boolean(deviceState.isPlaying);
     const isActivePlayer = Boolean(deviceState.isActivePlayer ?? isPlaying);
+    const keepalive = deviceState.keepalive === true;
 
     const normalizedLocal = normalizeDeviceRecord(
       {
@@ -4303,13 +4366,15 @@ export class SupabaseSyncService {
           headers: {
             Prefer: 'resolution=merge-duplicates,return=representation'
           },
-          body: payload
+          body: payload,
+          ...(keepalive ? { keepalive: true } : {})
         });
       } catch {
         // Still attempt Drive sync if available
       }
 
       const shouldScanAndroidDupes =
+        !keepalive &&
         normalizedLocal.platform === 'android' &&
         (deviceState.pruneDuplicates === true ||
           this._androidDevicesPrunedForUserId !== this.session.user.id);

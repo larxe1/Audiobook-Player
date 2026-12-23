@@ -1,12 +1,12 @@
 {
-  "version": "1.0.24",
-  "build": 25,
+  "version": "1.0.25",
+  "build": 26,
   "minNativeBuild": 24,
   "channel": "stable",
-  "publishedAt": "2026-11-23T22:15:00Z",
+  "publishedAt": "2026-12-23T03:22:00Z",
   "manifestUrl": "https://api.github.com/repos/larxe1/Audiobook-Player/releases/latest",
   "apkDownloadUrl": "https://github.com/larxe1/Audiobook-Player/releases/latest/download/Audiobook-Player.apk",
   "exeDownloadUrl": "https://github.com/larxe1/Audiobook-Player/releases/latest/download/Audiobook-Player.exe",
   "otaBundleUrl": "https://larxe1.github.io/Audiobook-Player/",
-  "releaseNotes": "Keep the Now Playing panel and mini-player bar visible across all Windows desktop window sizes and Android viewports."
+  "releaseNotes": "Keep the mobile mini-player visible under detail views, simplify the homepage and unified search, improve podcast tracking URL fallback and live Continue Listening presence, and keep Google Drive connect and reconnect controls visible with automatic token refresh and 401 retry."
 }

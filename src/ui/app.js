@@ -236,6 +236,7 @@ const STORAGE_DISMISSED_CONTINUE_KEY = 'multiplayer_dismissed_continue_v1';
 const STORAGE_AUTO_DRIVE_SYNC_KEY = 'multiplayer_auto_drive_sync_v1';
 const PODCAST_AUTO_REFRESH_INTERVAL_MS = 30 * 60 * 1000;
 const AUTO_DRIVE_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const REMOTE_DEVICE_LIVE_TTL_MS = 2 * 60 * 1000;
 
 function closestByAttr(node, attrNames = []) {
   let cur = node;
@@ -315,8 +316,18 @@ class AudiobookApp {
         if (errMsg) this.showError('Playback Error', errMsg);
       },
       onDriveTokenExpired: async () => {
-        const refreshed = await this.syncService?._trySilentGoogleRefresh?.().catch(() => false);
+        const refreshed =
+          typeof this.syncService?.ensureFreshGoogleToken === 'function'
+            ? await this.syncService.ensureFreshGoogleToken({ silent: true, force: true }).catch(() => false)
+            : await this.syncService?._trySilentGoogleRefresh?.({ force: true }).catch(() => false);
         return refreshed ? (this.syncService?.getGoogleAccessToken?.() || null) : null;
+      },
+      onDriveAuthRequired: () => {
+        this.showError(
+          'Google Drive Reconnect Needed',
+          'Your Google Drive session expired. Tap Continue with Google to resume streaming and syncing.',
+          { showRelogin: true }
+        );
       }
     });
 
@@ -380,6 +391,7 @@ class AudiobookApp {
       layoutMode: this._detectViewportLayout(initialAndroidAuto),
       desktopView: 'home', // 'home' | 'detail'
       mobileSheetOpen: false,
+      mobileDetailBookKey: null,
       mobileTab: 'home', // 'home' | 'library'
       shadeOpen: false,
       profileOpen: false,
@@ -1009,6 +1021,28 @@ class AudiobookApp {
     );
   }
 
+  _getDriveConnectionUiState() {
+    const rawState = this.syncService?.getGoogleDriveConnectionState?.();
+    if (rawState === 'connected' || rawState === 'expired' || rawState === 'disconnected') {
+      return rawState;
+    }
+    if (this._hasGoogleDriveToken()) {
+      return 'connected';
+    }
+    const hasStaleToken = Boolean(
+      this.syncService?.hasGoogleDriveToken?.() ||
+        this.syncService?.getGoogleAccessToken?.() ||
+        this.state?.driveModal?.token
+    );
+    if (hasStaleToken && this.syncService?.isGoogleTokenExpired?.()) {
+      return 'expired';
+    }
+    if (this.syncService?.needsDriveSyncReauth || this.syncService?.needsDriveConsent) {
+      return 'expired';
+    }
+    return 'disconnected';
+  }
+
   _hasGoogleDriveToken() {
     if (typeof this.syncService?.hasDriveSyncToken === 'function') {
       return Boolean(this.syncService.hasDriveSyncToken());
@@ -1298,7 +1332,15 @@ class AudiobookApp {
     this.state.devices = normalized;
 
     const myId = this.syncService?.deviceId || '';
-    const remotes = normalized.filter((d) => d.deviceId !== myId && d.currentBookKey);
+    const now = Date.now();
+    const remotes = normalized.filter(
+      (d) =>
+        d.deviceId !== myId &&
+        d.currentBookKey &&
+        (d.isActivePlayer || d.isPlaying) &&
+        d.lastSeenMs > 0 &&
+        now - d.lastSeenMs <= REMOTE_DEVICE_LIVE_TTL_MS
+    );
     if (remotes.length === 0) {
       this.state.remotePlaybackPrompt = null;
       return;
@@ -1387,7 +1429,8 @@ class AudiobookApp {
             ? overrides.durationSec
             : Math.round(Number(snap.durationSec || activeBook?.totalDurationSec || 0)),
         isPlaying,
-        isActivePlayer: overrides.isActivePlayer ?? isPlaying
+        isActivePlayer: overrides.isActivePlayer ?? isPlaying,
+        ...(overrides.keepalive ? { keepalive: true } : {})
       })
       .catch(() => null);
   }
@@ -1835,8 +1878,13 @@ class AudiobookApp {
           uiChanged = true;
         }
 
-        if (this.audioEngine?.playing && Date.now() - this._lastDeviceRegisterAt >= 14000) {
-          this._syncCurrentDevicePlaybackState({ isPlaying: true, isActivePlayer: true });
+        const isVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+        const heartbeatInterval = this.audioEngine?.playing ? 14000 : 44000;
+        if (isVisible && Date.now() - this._lastDeviceRegisterAt >= heartbeatInterval) {
+          this._syncCurrentDevicePlaybackState({
+            isPlaying: Boolean(this.audioEngine?.playing),
+            isActivePlayer: true
+          });
         }
 
         if (uiChanged) {
@@ -2328,8 +2376,17 @@ class AudiobookApp {
       });
 
       document.addEventListener('visibilitychange', () => {
+        if (this._destroyed) return;
         if (document.visibilityState === 'visible') {
           triggerResumeSync('visibility');
+        } else if (document.visibilityState === 'hidden' && !this.audioEngine?.playing) {
+          if (this._hasCloudSyncAuth()) {
+            this._syncCurrentDevicePlaybackState({
+              isPlaying: false,
+              isActivePlayer: false,
+              keepalive: true
+            });
+          }
         }
       });
 
@@ -2365,9 +2422,25 @@ class AudiobookApp {
         triggerResumeSync('online');
       });
       window.addEventListener('pagehide', () => {
+        if (this._destroyed) return;
         this._persistProgressCheckpoint(true);
         if (this._hasCloudSyncAuth()) {
-          this._syncCurrentDevicePlaybackState({ isPlaying: false, isActivePlayer: false });
+          this._syncCurrentDevicePlaybackState({
+            isPlaying: false,
+            isActivePlayer: false,
+            keepalive: true
+          });
+        }
+      });
+      window.addEventListener('beforeunload', () => {
+        if (this._destroyed) return;
+        this._persistProgressCheckpoint(true);
+        if (this._hasCloudSyncAuth()) {
+          this._syncCurrentDevicePlaybackState({
+            isPlaying: false,
+            isActivePlayer: false,
+            keepalive: true
+          });
         }
       });
       if (typeof window.history?.pushState === 'function') {
@@ -2526,14 +2599,16 @@ class AudiobookApp {
     }
     if (this.state.mobileSheetOpen) {
       this.state.mobileSheetOpen = false;
+      this.render();
+      return markHandled();
+    }
+    if (this.state.mobileDetailBookKey) {
+      this.state.mobileDetailBookKey = null;
       this.state.detailBookKey = null;
       this.render();
       return markHandled();
     }
-    if (
-      (this.state.layoutMode === 'desktop' && this.state.desktopView === 'detail') ||
-      Boolean(this.state.detailBookKey)
-    ) {
+    if (this.state.layoutMode === 'desktop' && this.state.desktopView === 'detail') {
       this.state.desktopView = 'home';
       this.state.detailBookKey = null;
       this.render();
@@ -3186,63 +3261,34 @@ class AudiobookApp {
     );
   }
 
-  async openSearchModal(initialQuery = '', searchFilter = '', categoryId = '') {
+  async openSearchModal(initialQuery = '', _searchFilter = '', _categoryId = '') {
     const cleanQuery = String(initialQuery || '').trim();
-    const defaultCat = PODCAST_CATEGORIES?.[0]?.id || 'trending';
-    const activeCategory =
-      String(categoryId || '').trim() ||
-      this.state.podcastModal?.activeCategory ||
-      defaultCat;
-    const resolvedFilter =
-      searchFilter === 'audiobooks' || searchFilter === 'podcasts' || searchFilter === 'all'
-        ? searchFilter
-        : categoryId
-          ? 'podcasts'
-          : this.state.podcastModal?.searchFilter || 'all';
     this.state.profileOpen = false;
     this.state.contextMenu = null;
     this.state.podcastModal = {
       ...this.state.podcastModal,
       open: true,
       query: cleanQuery,
-      searchFilter: resolvedFilter,
-      activeCategory,
-      loading: resolvedFilter !== 'audiobooks',
+      searchFilter: 'all',
+      activeCategory: '',
+      loading: Boolean(cleanQuery),
       subscribingId: '',
       error: '',
-      results:
-        !cleanQuery && Array.isArray(this.state.podcastModal?.results) && this.state.podcastModal.results.length > 0
-          ? this.state.podcastModal.results
-          : Array.isArray(CURATED_PODCAST_DIRECTORY)
-            ? CURATED_PODCAST_DIRECTORY.slice(0, 12)
-            : []
+      results: []
     };
     this.render();
-    if (resolvedFilter === 'audiobooks') {
-      return;
-    }
     if (cleanQuery) {
       await this.runPodcastSearch(cleanQuery);
-    } else {
-      await this.selectPodcastCategory(activeCategory);
     }
   }
 
   async openPodcastModal(initialQuery = '', categoryId = '') {
-    return this.openSearchModal(initialQuery, 'podcasts', categoryId);
+    return this.openSearchModal(initialQuery, 'all', categoryId);
   }
 
-  setSearchFilter(filter = 'all') {
-    const clean = filter === 'audiobooks' || filter === 'podcasts' ? filter : 'all';
-    this.state.podcastModal.searchFilter = clean;
+  setSearchFilter(_filter = 'all') {
+    this.state.podcastModal.searchFilter = 'all';
     this.render();
-    if (
-      clean !== 'audiobooks' &&
-      this.state.podcastModal.query &&
-      (!Array.isArray(this.state.podcastModal.results) || this.state.podcastModal.results.length === 0)
-    ) {
-      void this.runPodcastSearch(this.state.podcastModal.query);
-    }
   }
 
   closePodcastModal() {
@@ -3260,15 +3306,12 @@ class AudiobookApp {
     this.render();
   }
 
-  async selectPodcastCategory(categoryId = 'trending') {
-    const cat =
-      (Array.isArray(PODCAST_CATEGORIES) &&
-        PODCAST_CATEGORIES.find((c) => c.id === categoryId)) ||
-      PODCAST_CATEGORIES?.[0] || { id: 'trending', label: 'Trending', query: 'top podcasts' };
-    this.state.podcastModal.activeCategory = cat.id;
+  async selectPodcastCategory(_categoryId = '') {
+    this.state.podcastModal.activeCategory = '';
     this.state.podcastModal.query = '';
     this.state.podcastModal.error = '';
-    this.state.podcastModal.loading = true;
+    this.state.podcastModal.loading = false;
+    this.state.podcastModal.results = [];
     const inputEl =
       this.rootEl?.querySelector?.('#podcastSearchInput') ||
       (typeof document !== 'undefined' ? document.getElementById('podcastSearchInput') : null);
@@ -3276,26 +3319,17 @@ class AudiobookApp {
       inputEl.value = '';
     }
     this.render();
-
-    const reqId = (this._podcastSearchReqId = (this._podcastSearchReqId || 0) + 1);
-    const results = await searchPodcasts(cat.query).catch(() => []);
-    if (reqId !== this._podcastSearchReqId) return;
-    this.state.podcastModal.loading = false;
-    this.state.podcastModal.results = Array.isArray(results) ? results : [];
-    this.render();
   }
 
   async runPodcastSearch(query = '') {
     const clean = String(query ?? '').trim();
     this.state.podcastModal.query = clean;
     this.state.podcastModal.error = '';
-    if (this.state.podcastModal.searchFilter === 'audiobooks') {
-      this.state.podcastModal.loading = false;
-      this.render();
-      return;
-    }
     if (!clean) {
-      await this.selectPodcastCategory(this.state.podcastModal.activeCategory || 'trending');
+      this._podcastSearchReqId = (this._podcastSearchReqId || 0) + 1;
+      this.state.podcastModal.loading = false;
+      this.state.podcastModal.results = [];
+      this.render();
       return;
     }
     this.state.podcastModal.loading = true;
@@ -3468,6 +3502,9 @@ class AudiobookApp {
         this.state.desktopView = 'home';
       }
     }
+    if (this.state.mobileDetailBookKey === bookKey) {
+      this.state.mobileDetailBookKey = null;
+    }
     if (this.state.activeBookKey === bookKey) {
       try {
         this.audioEngine?.pause?.();
@@ -3575,6 +3612,9 @@ class AudiobookApp {
       if (this.state.desktopView === 'detail') {
         this.state.desktopView = 'home';
       }
+    }
+    if (this.state.mobileDetailBookKey === bookKey) {
+      this.state.mobileDetailBookKey = null;
     }
     if (this.state.activeBookKey === bookKey) {
       try {
@@ -4094,6 +4134,9 @@ class AudiobookApp {
           this.state.desktopView = 'home';
         }
       }
+      if (this.state.mobileDetailBookKey && wipedBookKeys.includes(this.state.mobileDetailBookKey)) {
+        this.state.mobileDetailBookKey = null;
+      }
 
       this._persistBooks();
 
@@ -4431,6 +4474,9 @@ class AudiobookApp {
       this.state.detailBookKey = this.books[0]?.bookKey || null;
       if (this.state.desktopView === 'detail') this.state.desktopView = 'home';
     }
+    if (this.state.mobileDetailBookKey && deletedKeys.includes(this.state.mobileDetailBookKey)) {
+      this.state.mobileDetailBookKey = null;
+    }
     if (this.state.activeBookKey && deletedKeys.includes(this.state.activeBookKey)) {
       this.audioEngine?.pause?.();
       this.state.activeBookKey = this.books[0]?.bookKey || null;
@@ -4481,11 +4527,20 @@ class AudiobookApp {
     const tokenInput = typeof tokenOrOptions === 'string' ? tokenOrOptions : '';
     const silent = Boolean(options.silent);
 
-    const cleanToken = (tokenInput || this.syncService.getGoogleAccessToken() || '').trim();
+    let cleanToken = (tokenInput || this.syncService.getGoogleAccessToken() || '').trim();
     const cleanFolderId = (folderIdInput || '').trim();
+    const tokenMissingOrExpired = !cleanToken || Boolean(this.syncService?.isGoogleTokenExpired?.());
+    if (tokenMissingOrExpired && typeof this.syncService?.ensureFreshGoogleToken === 'function') {
+      const refreshed = await this.syncService
+        .ensureFreshGoogleToken({ silent: true, force: true })
+        .catch(() => false);
+      if (refreshed) {
+        cleanToken = String(this.syncService.getGoogleAccessToken?.() || cleanToken).trim();
+      }
+    }
     if (!cleanToken) {
       if (silent) return;
-      const msg = 'Your Google Drive session is not connected. Click Continue with Google to authorize Drive.';
+      const msg = 'Your Google Drive session is not connected. Click Connect with Google to authorize Drive.';
       this.state.driveModal = {
         ...this.state.driveModal,
         error: msg
@@ -4525,12 +4580,39 @@ class AudiobookApp {
     }
 
     try {
-      const driveBooks = await scanGoogleDriveFolder(cleanToken, cleanFolderId, undefined, {
+      const scanOpts = {
         signal: this._syncAbortController?.signal,
         timeoutMs: 15000,
         concurrency: 4,
         onProgress: silent ? undefined : (p) => this._updateSyncProgress(p)
-      });
+      };
+      let driveBooks;
+      try {
+        driveBooks = await scanGoogleDriveFolder(cleanToken, cleanFolderId, undefined, scanOpts);
+      } catch (firstErr) {
+        const isAuthErr =
+          firstErr?.status === 401 ||
+          /\b401\b|unauthorized|invalid credentials/i.test(String(firstErr?.message || ''));
+        if (isAuthErr && typeof this.syncService?.ensureFreshGoogleToken === 'function') {
+          const refreshed = await this.syncService
+            .ensureFreshGoogleToken({ silent: true, force: true })
+            .catch(() => false);
+          const nextToken = refreshed
+            ? String(this.syncService.getGoogleAccessToken?.() || '').trim()
+            : '';
+          if (nextToken && nextToken !== cleanToken) {
+            cleanToken = nextToken;
+            this.syncService.setGoogleAccessToken(cleanToken);
+            this.audioEngine.setDriveAccessToken(cleanToken);
+            this.state.driveModal.token = cleanToken;
+            driveBooks = await scanGoogleDriveFolder(cleanToken, cleanFolderId, undefined, scanOpts);
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
       this.state.syncProgress.active = false;
       this._syncAbortController = null;
       this._lastAutoDriveSyncAt = Date.now();
@@ -4627,7 +4709,10 @@ class AudiobookApp {
       } else {
         const errMsg = err?.message || 'Google Drive sync failed.';
         this.state.driveModal.error = errMsg;
-        this.showError('Google Drive Sync Error', errMsg, { showRelogin: err?.status === 401 });
+        const isAuthErr =
+          err?.status === 401 ||
+          /\b401\b|unauthorized|invalid credentials|expired/i.test(String(errMsg));
+        this.showError('Google Drive Sync Error', errMsg, { showRelogin: isAuthErr });
       }
     }
   }
@@ -4816,6 +4901,8 @@ class AudiobookApp {
     this.state.needsDriveSyncReauth = false;
     this.state.activeBookKey = null;
     this.state.detailBookKey = null;
+    this.state.mobileDetailBookKey = null;
+    this.state.mobileSheetOpen = false;
     this.state.profileOpen = false;
     this.state.settingsModalOpen = false;
     this.state.contextMenu = null;
@@ -5414,8 +5501,25 @@ class AudiobookApp {
   _renderSettingsModal() {
     if (!this.state.settingsModalOpen) return '';
     const activeBook = this.getActiveBook();
-    const { theme, autoDriveSyncEnabled, advancedSettingsExpanded, enrichingBookKey } = this.state;
+    const { autoDriveSyncEnabled, advancedSettingsExpanded, enrichingBookKey } = this.state;
     const driveStats = this._getDriveSyncedBooksStats();
+    const driveUiState = this._getDriveConnectionUiState();
+    const driveStatusLabel =
+      driveUiState === 'connected'
+        ? 'Connected'
+        : driveUiState === 'expired'
+          ? 'Reconnect Needed'
+          : 'Not Connected';
+    const driveStatusBadgeCls =
+      driveUiState === 'connected'
+        ? 'bg-[#1ed760]/15 text-[#1ed760] border-[#1ed760]/35'
+        : driveUiState === 'expired'
+          ? 'bg-amber-500/15 text-amber-300 border-amber-400/35'
+          : 'bg-white/5 text-[var(--text-secondary)] border-[var(--border-subtle)]';
+    const driveConnectLabel =
+      driveUiState === 'connected' || driveUiState === 'expired'
+        ? 'Reconnect Google Drive'
+        : 'Connect Google Drive';
 
     return `
       <div class="modal-backdrop fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
@@ -5436,16 +5540,25 @@ class AudiobookApp {
               <button type="button" data-action="set-theme" data-theme="amoled" class="btn-press filter-pill px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-[#1ed760] text-[#050506]">True Black</button>
             </div>
 
-            <div class="surface-card rounded-2xl p-3.5 flex items-center justify-between gap-3">
-              <div class="min-w-0">
-                <div class="text-xs font-bold text-white">Google Drive Auto-Sync</div>
-                <div class="text-[11px] text-[var(--text-secondary)]">Automatically scan your linked Drive folder for new or removed audiobooks</div>
+            <div class="surface-card rounded-2xl p-3.5 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-xs font-bold text-white">Google Drive</span>
+                    <span data-drive-status="${escapeHtml(driveUiState)}" class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${driveStatusBadgeCls}">${driveStatusLabel}</span>
+                  </div>
+                  <div class="text-[11px] text-[var(--text-secondary)] mt-0.5">Auto-Sync scans your linked Drive folder for new or removed audiobooks</div>
+                </div>
+                <button type="button" data-action="toggle-auto-drive-sync" aria-pressed="${autoDriveSyncEnabled !== false ? 'true' : 'false'}" class="btn-press px-3 py-1.5 rounded-full text-xs font-bold shrink-0 ${
+                  autoDriveSyncEnabled !== false
+                    ? 'bg-[#1ed760] text-[#050506]'
+                    : 'surface-panel text-[var(--text-secondary)] border border-[var(--border-subtle)]'
+                }">${autoDriveSyncEnabled !== false ? 'On' : 'Off'}</button>
               </div>
-              <button type="button" data-action="toggle-auto-drive-sync" aria-pressed="${autoDriveSyncEnabled !== false ? 'true' : 'false'}" class="btn-press px-3 py-1.5 rounded-full text-xs font-bold shrink-0 ${
-                autoDriveSyncEnabled !== false
-                  ? 'bg-[#1ed760] text-[#050506]'
-                  : 'surface-panel text-[var(--text-secondary)] border border-[var(--border-subtle)]'
-              }">${autoDriveSyncEnabled !== false ? 'On' : 'Off'}</button>
+              <div class="flex flex-wrap items-center gap-2">
+                <button type="button" data-action="login-google" class="btn-press px-3.5 py-1.5 rounded-full bg-[#1ed760] text-[#050506] text-xs font-bold">${driveConnectLabel}</button>
+                <button type="button" data-action="connect-drive" class="btn-press px-3.5 py-1.5 rounded-full surface-panel border border-[var(--border-subtle)] hover:bg-white/10 text-xs font-semibold text-white">Sync Now</button>
+              </div>
             </div>
 
             <div class="surface-card rounded-2xl overflow-hidden">
@@ -6013,32 +6126,51 @@ class AudiobookApp {
   _renderDriveSyncModal() {
     const { open, folderId, token, loading, error } = this.state.driveModal;
     if (!open) return '';
-    const hasToken = Boolean(token || this.syncService.getGoogleAccessToken());
     const driveStats = this._getDriveSyncedBooksStats();
+    const driveUiState = this._getDriveConnectionUiState();
+    const driveStatusLabel =
+      driveUiState === 'connected'
+        ? 'Connected'
+        : driveUiState === 'expired'
+          ? 'Reconnect Needed'
+          : 'Not Connected';
+    const driveStatusBadgeCls =
+      driveUiState === 'connected'
+        ? 'bg-[#1ed760]/15 text-[#1ed760] border-[#1ed760]/35'
+        : driveUiState === 'expired'
+          ? 'bg-amber-500/15 text-amber-300 border-amber-400/35'
+          : 'bg-white/5 text-[var(--text-secondary)] border-[var(--border-subtle)]';
+    const googleBtnLabel =
+      driveUiState === 'connected' || driveUiState === 'expired'
+        ? 'Reconnect Google'
+        : 'Connect with Google';
 
     return `
       <div class="modal-backdrop fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
         <div class="sheet-modal w-full max-w-md rounded-3xl overflow-hidden">
           <div class="px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3">
-            <h2 class="text-base font-bold text-white truncate">Sync Google Drive</h2>
+            <div class="flex items-center gap-2 min-w-0">
+              <h2 class="text-base font-bold text-white truncate">Sync Google Drive</h2>
+              <span data-drive-status="${escapeHtml(driveUiState)}" class="px-2 py-0.5 rounded-full border text-[10px] font-semibold shrink-0 ${driveStatusBadgeCls}">${driveStatusLabel}</span>
+            </div>
             <button type="button" data-action="close-drive-modal" aria-label="Close" class="btn-press p-1.5 rounded-full hover:bg-white/10 text-[var(--text-secondary)] hover:text-white">
               ${ICON_CLOSE(18)}
             </button>
           </div>
 
           <form id="driveSyncForm" class="p-5 space-y-4">
-            ${
-              !hasToken
-                ? `<div class="space-y-1.5">
-                    <label for="driveTokenInput" class="block text-xs font-medium text-[var(--text-secondary)]">Google OAuth Token</label>
-                    <input id="driveTokenInput" type="password" value="${escapeHtml(token)}" placeholder="Paste Google OAuth access token..." class="w-full px-3.5 py-2.5 rounded-xl bg-white/5 border border-[var(--border-subtle)] text-xs text-white placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#1ed760]/60" />
-                  </div>`
-                : ''
-            }
             <div class="space-y-1.5">
               <label for="driveFolderIdInput" class="block text-xs font-medium text-[var(--text-secondary)]">Google Drive Folder Link or ID</label>
               <input id="driveFolderIdInput" type="text" value="${escapeHtml(folderId)}" placeholder="Paste Drive folder URL or ID (blank scans all Drive)" class="w-full px-3.5 py-2.5 rounded-xl bg-white/5 border border-[var(--border-subtle)] text-xs text-white placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#1ed760]/60" />
             </div>
+
+            <details class="rounded-xl bg-white/[0.03] border border-[var(--border-subtle)] px-3 py-2">
+              <summary class="text-[11px] font-medium text-[var(--text-secondary)] cursor-pointer select-none">Advanced: paste access token manually</summary>
+              <div class="space-y-1.5 pt-2.5">
+                <label for="driveTokenInput" class="block text-xs font-medium text-[var(--text-secondary)]">Google OAuth Token</label>
+                <input id="driveTokenInput" type="password" value="${escapeHtml(token)}" placeholder="Paste Google OAuth access token..." class="w-full px-3.5 py-2.5 rounded-xl bg-white/5 border border-[var(--border-subtle)] text-xs text-white placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#1ed760]/60" />
+              </div>
+            </details>
 
             ${loading ? this._renderSyncProgressBarHtml() : ''}
 
@@ -6050,14 +6182,17 @@ class AudiobookApp {
 
             <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
               ${
+                !loading
+                  ? `<button type="button" data-action="login-google" class="btn-press px-4 py-2 rounded-full bg-white/10 border border-white/15 text-xs font-semibold text-white hover:bg-white/15 mr-auto">${googleBtnLabel}</button>`
+                  : ''
+              }
+              ${
                 driveStats.totalDriveCount > 0 && !loading
-                  ? `<button type="button" data-action="open-wipe-synced-modal" class="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-red-500/15 border border-red-500/30 text-xs font-semibold text-red-300 hover:bg-red-500/25 mr-auto">
+                  ? `<button type="button" data-action="open-wipe-synced-modal" class="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-red-500/15 border border-red-500/30 text-xs font-semibold text-red-300 hover:bg-red-500/25">
                       ${ICON_TRASH(13)}
                       <span>Wipe Synced Files</span>
                     </button>`
-                  : !hasToken && !loading
-                    ? `<button type="button" data-action="login-google" class="btn-press px-4 py-2 rounded-full surface-card text-xs font-semibold text-white mr-auto">Continue with Google</button>`
-                    : ''
+                  : ''
               }
               ${
                 loading
@@ -6387,15 +6522,16 @@ class AudiobookApp {
 
   _renderMobileBookCard(book, activeBook, displayTitle = null, orderPill = '', nested = false) {
     const isActive = activeBook?.bookKey === book.bookKey;
+    const isPlayingThis = isActive && Boolean(this.state.snapshot?.playing);
     const shownTitle = displayTitle || book.title;
     return `
       <div data-book-key="${escapeHtml(book.bookKey)}" class="library-context-target surface-card ${nested ? 'rounded-xl p-2 franchise-book-item' : 'rounded-2xl p-2.5'} flex items-center gap-3 overflow-hidden min-w-0 ${
         isActive ? 'ring-1 ring-[#1ed760]/50' : ''
       }">
-        <button data-action="play-book" data-book="${escapeHtml(book.bookKey)}" class="${nested ? 'w-11 h-11' : 'w-14 h-14'} rounded-xl overflow-hidden shrink-0">
+        <button type="button" data-action="open-detail" data-book="${escapeHtml(book.bookKey)}" class="${nested ? 'w-11 h-11' : 'w-14 h-14'} rounded-xl overflow-hidden shrink-0">
           ${this._renderCoverImg(book)}
         </button>
-        <button data-action="play-book" data-book="${escapeHtml(book.bookKey)}" class="min-w-0 flex-1 text-left">
+        <button type="button" data-action="open-detail" data-book="${escapeHtml(book.bookKey)}" class="min-w-0 flex-1 text-left">
           <div class="flex items-center gap-1.5 min-w-0">
             ${orderPill ? `<span class="series-order-pill">${escapeHtml(orderPill)}</span>` : ''}
             <span class="${nested ? 'text-xs' : 'text-sm'} font-semibold truncate ${isActive ? 'text-[#1ed760]' : 'text-[var(--text-primary)]'}">${escapeHtml(shownTitle)}</span>
@@ -6408,6 +6544,9 @@ class AudiobookApp {
         </button>
         <div class="flex items-center gap-1.5 shrink-0">
           ${this._renderRemoteOriginBadge(book)}${this._renderSourceBadges(book, 15)}
+          <button type="button" data-action="play-book" data-book="${escapeHtml(book.bookKey)}" aria-label="${isPlayingThis ? 'Pause' : 'Play'}" class="play-fab w-9 h-9 shrink-0">
+            ${isPlayingThis ? ICON_PAUSE(15) : ICON_PLAY(15)}
+          </button>
         </div>
       </div>`;
   }
@@ -6806,9 +6945,116 @@ class AudiobookApp {
       .join('');
   }
 
+  _renderMobileDetail(book) {
+    const chapters = book.chapters || [];
+    const activeBook = this.getActiveBook();
+    const isCurrent = activeBook?.bookKey === book.bookKey;
+    const isEnriching = this.state.enrichingBookKey === book.bookKey;
+    const isPodcast = Boolean(book.isPodcast || book.sources?.includes('podcast'));
+    const isRefreshing = this.state.refreshingPodcastKeys.has(book.bookKey);
+    const isPlayingThis = isCurrent && Boolean(this.state.snapshot?.playing);
+
+    return `
+      <div id="mobileDetailView" class="ui-view-enter space-y-5 min-w-0 pb-6">
+        <div class="flex items-center justify-between gap-2">
+          <button type="button" data-action="close-mobile-detail" class="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full surface-card text-xs font-medium text-white shrink-0">
+            ${ICON_CHEVRON('left', 14)}
+            <span>Back</span>
+          </button>
+          ${
+            isCurrent
+              ? `<button type="button" data-action="open-mobile-sheet" class="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#1ed760]/15 border border-[#1ed760]/40 text-xs font-semibold text-[#1ed760] shrink-0">
+                  <span>Open Player</span>
+                </button>`
+              : ''
+          }
+        </div>
+
+        <div class="flex items-start gap-4 min-w-0">
+          <div class="w-28 h-28 rounded-2xl overflow-hidden shadow-xl shrink-0">
+            ${this._renderCoverImg(book)}
+          </div>
+          <div class="min-w-0 flex-1 space-y-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              ${this._renderDownloadedIcon(book, 14)}
+              ${
+                !isPodcast && book.series
+                  ? `<span class="series-order-pill">${escapeHtml(book.series)}${book.seriesOrder != null ? ` #${book.seriesOrder}` : ''}</span>`
+                  : ''
+              }
+              ${
+                isPodcast
+                  ? `<span data-ab-podcast-listening="${escapeHtml(book.bookKey)}" class="text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">${this._formatPodcastListeningHours(book.totalListeningSec)}</span>`
+                  : ''
+              }
+            </div>
+            ${
+              isCurrent
+                ? `<button type="button" data-action="open-mobile-sheet" class="text-left text-xl font-extrabold text-white clamp-2 leading-tight hover:text-[#1ed760] transition-colors">${escapeHtml(book.title)}</button>`
+                : `<h1 class="text-xl font-extrabold text-white clamp-2 leading-tight">${escapeHtml(book.title)}</h1>`
+            }
+            <div class="text-xs text-[var(--text-secondary)] truncate">
+              ${escapeHtml(book.author)}${!isPodcast && book.narrator ? ` • ${escapeHtml(book.narrator)}` : ''}
+            </div>
+          </div>
+        </div>
+
+        ${
+          book.description
+            ? `<p class="text-xs text-[var(--text-secondary)] leading-relaxed line-clamp-3">${escapeHtml(book.description)}</p>`
+            : ''
+        }
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" data-action="play-book" data-book="${escapeHtml(book.bookKey)}" class="btn-press inline-flex items-center gap-2 px-5 py-2 rounded-full bg-[#1ed760] text-[#050506] text-xs font-bold">
+            ${isPlayingThis ? ICON_PAUSE(15) : ICON_PLAY(15)}
+            <span>${isPlayingThis ? 'Pause' : 'Play'}</span>
+          </button>
+          ${
+            isPodcast
+              ? `<button type="button" data-action="refresh-podcast-feed" data-book-key="${escapeHtml(book.bookKey)}" class="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full surface-card text-xs font-semibold text-white">
+                  ${ICON_REFRESH(13)}
+                  <span>${isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+                </button>
+                <button type="button" data-action="reset-book-progress" data-book="${escapeHtml(book.bookKey)}" class="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full surface-card text-xs font-semibold text-white">
+                  <span>Reset Progress</span>
+                </button>
+                <button type="button" data-action="unsubscribe-podcast" data-book-key="${escapeHtml(book.bookKey)}" class="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full surface-card text-xs font-semibold text-red-300">
+                  <span>Unfollow</span>
+                </button>`
+              : `<button type="button" data-action="toggle-download" data-book="${escapeHtml(book.bookKey)}" class="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full surface-card text-xs font-semibold text-white">
+                  ${book.offlineCached ? ICON_DOWNLOADED(14) : ICON_DOWNLOAD_CIRCLE(15)}
+                  <span>${book.offlineCached ? 'Saved' : 'Download'}</span>
+                </button>
+                <button type="button" data-action="open-cover-search" data-book="${escapeHtml(book.bookKey)}" class="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full surface-card text-xs font-semibold text-white">
+                  ${ICON_COVER_IMAGE(14)}
+                  <span>Cover</span>
+                </button>
+                <button type="button" data-action="auto-match-tags" data-book="${escapeHtml(book.bookKey)}" class="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full surface-card text-xs font-semibold text-white">
+                  ${ICON_SPARKLES(14, 'text-[#60a5fa]')}
+                  <span>${isEnriching ? 'Matching...' : 'Auto-Match'}</span>
+                </button>`
+          }
+        </div>
+
+        <div class="space-y-2 pb-4">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-sm font-bold text-white">${isPodcast ? 'Episodes' : 'Chapters'} (${chapters.length})</h3>
+          </div>
+          <div class="space-y-1.5">
+            ${this._renderChaptersHierarchy(book, isCurrent, true)}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   _renderAndroidMobileView(activeBook, snap) {
     const filtered = this.getFilteredBooks();
     const isPodcastTab = this.state.filterSource === 'podcasts';
+    const mobileDetailBook = this.state.mobileDetailBookKey
+      ? this.books.find((b) => b.bookKey === this.state.mobileDetailBookKey) || null
+      : null;
     const duration = Math.max(1, snap.durationSec || activeBook?.totalDurationSec || 1);
     const pos = Math.max(0, Math.min(duration, snap.positionSec || 0));
     const pct = Math.min(100, Math.max(0, (pos / duration) * 100));
@@ -6825,10 +7071,10 @@ class AudiobookApp {
         <!-- Mobile Top Header -->
         <div class="px-4 pb-2 mobile-safe-top shrink-0 flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0">
-            <div class="flex items-center gap-1.5 shrink-0 pr-1">
+            <button type="button" data-action="go-home" class="btn-press flex items-center gap-1.5 shrink-0 pr-1 text-left">
               <img src="./public/icon-192.png" alt="" class="app-brand-icon" style="width:22px;height:22px;border-radius:6px;object-fit:cover;flex-shrink:0;" />
               <span class="text-xs font-bold tracking-tight text-white">MultiPlayer</span>
-            </div>
+            </button>
             ${chip('audiobooks', 'Audiobooks', !isPodcastTab)}
             ${chip('podcasts', 'Podcasts', isPodcastTab)}
           </div>
@@ -6843,7 +7089,11 @@ class AudiobookApp {
         ${this._renderWorkspaceBanners()}
 
         <!-- Mobile Scrollable Content -->
-        <div id="mobileMainScroll" class="ui-view-enter flex-1 overflow-y-auto px-4 pb-4 min-h-0 space-y-6 min-w-0 flex flex-col">
+        <div id="mobileMainScroll" class="ui-view-enter flex-1 overflow-y-auto px-4 pb-4 min-h-0 space-y-5 min-w-0 flex flex-col">
+          ${
+            mobileDetailBook
+              ? this._renderMobileDetail(mobileDetailBook)
+              : `
           ${this._renderContinueFromDeviceCard()}
           ${
             isPodcastTab && filtered.length === 0
@@ -6864,65 +7114,18 @@ class AudiobookApp {
                       <button data-action="clear-filters" class="btn-press px-4 py-2 rounded-full surface-card text-xs font-medium text-[#1ed760]">Clear filters</button>
                     </div>`
                   : `
-          <!-- 2-Column Quick-Resume Grid -->
-          <div class="ui-stagger-grid grid grid-cols-2 gap-2.5">
-            ${filtered
-              .slice(0, 4)
-              .map(
-                (book) => `
-              <button data-action="play-book" data-book="${escapeHtml(book.bookKey)}" data-book-key="${escapeHtml(book.bookKey)}" class="library-context-target btn-press surface-card rounded-xl p-1.5 flex items-center gap-2.5 text-left overflow-hidden min-w-0 ${
-                  activeBook?.bookKey === book.bookKey ? 'ring-1 ring-[#1ed760]/60' : ''
-                }">
-                <div class="w-12 h-12 rounded-lg overflow-hidden shrink-0">
-                  ${this._renderCoverImg(book)}
-                </div>
-                <div class="min-w-0 flex-1">
-                  <div class="text-xs font-semibold text-[var(--text-primary)] clamp-2 leading-tight">${escapeHtml(book.title)}</div>
-                </div>
-              </button>`
-              )
-              .join('')}
-          </div>
-
           ${this._renderNewEpisodesShelf('mobile')}
 
-          <!-- Jump back in (zero subtitle!) -->
-          <section class="ui-view-enter space-y-3">
-            <h2 class="text-lg font-bold tracking-tight text-[var(--text-primary)]">Jump back in</h2>
-            <div id="mobileJumpStrip" class="ui-stagger-grid flex gap-3 overflow-x-auto pb-1">
-              ${filtered
-                .map(
-                  (book) => `
-                <div data-book-key="${escapeHtml(book.bookKey)}" class="library-context-target w-36 shrink-0 surface-card rounded-2xl p-2.5 space-y-2 overflow-hidden min-w-0">
-                  <button data-action="play-book" data-book="${escapeHtml(book.bookKey)}" class="w-full aspect-square rounded-xl overflow-hidden block relative group">
-                    ${this._renderCoverImg(book)}
-                  </button>
-                  <div class="min-w-0 space-y-1">
-                    <button data-action="play-book" data-book="${escapeHtml(book.bookKey)}" class="text-left text-xs font-semibold text-[var(--text-primary)] clamp-2 leading-snug w-full">${escapeHtml(book.title)}</button>
-                    <div class="flex items-center justify-between gap-1 min-w-0">
-                      <span class="text-[11px] text-[var(--text-secondary)] truncate min-w-0">${escapeHtml(book.author)}</span>
-                      <div class="flex items-center gap-1 shrink-0">${this._renderRemoteOriginBadge(book)}${this._renderSourceBadges(book, 12)}</div>
-                    </div>
-                    <div class="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-                      ${this._renderDownloadedIcon(book, 14)}
-                      <span data-ab-timeleft data-book-key="${escapeHtml(book.bookKey)}" class="truncate">${formatRemaining(book.totalDurationSec, book.positionSec)}</span>
-                    </div>
-                  </div>
-                </div>`
-                )
-                .join('')}
-            </div>
-          </section>
-
-          <!-- Library (Franchise Folders + Books) -->
-          <section class="ui-view-enter space-y-2.5">
+          <!-- Clean Library / Your Podcasts Section -->
+          <section class="ui-view-enter space-y-2.5 pb-2">
             <div class="flex items-center justify-between gap-2">
-              <h2 class="text-lg font-bold tracking-tight text-[var(--text-primary)]">Library</h2>
+              <h2 class="text-lg font-bold tracking-tight text-[var(--text-primary)]">${isPodcastTab ? 'Your Podcasts' : 'Library'}</h2>
             </div>
             <div class="ui-stagger-grid space-y-2">
               ${this._renderGroupedLibraryEntries(filtered, activeBook, 'mobile')}
             </div>
           </section>`
+          }`
           }
         </div>
 
@@ -7011,7 +7214,7 @@ class AudiobookApp {
 
         <div class="mt-6 flex items-start justify-between gap-3 min-w-0">
           <div class="min-w-0 flex-1">
-            <h3 class="text-xl font-bold text-white clamp-2 leading-tight">${escapeHtml(book.title)}</h3>
+            <button type="button" data-action="open-detail" data-book="${escapeHtml(book.bookKey)}" class="text-left text-xl font-bold text-white clamp-2 leading-tight hover:text-[#1ed760] transition-colors">${escapeHtml(book.title)}</button>
             <p class="text-sm text-[var(--text-secondary)] truncate mt-0.5">${escapeHtml(book.author)}${book.narrator ? ` • ${escapeHtml(book.narrator)}` : ''}</p>
             <p class="text-xs text-[#1ed760] truncate mt-1">${escapeHtml(chapter?.title || '')}</p>
           </div>
@@ -7123,10 +7326,10 @@ class AudiobookApp {
           <!-- Left Collapsible Library Sidebar -->
           <aside class="${sidebarCollapsed ? 'w-[72px]' : 'w-52 lg:w-64 xl:w-72'} shrink-0 surface-panel rounded-2xl flex flex-col overflow-hidden transition-all duration-300">
             <div class="p-3 space-y-2 border-b border-[var(--border-subtle)]">
-              <div class="flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-2.5 px-2.5'} py-1">
+              <button type="button" data-action="go-home" class="btn-press w-full flex items-center ${sidebarCollapsed ? 'justify-center' : 'gap-2.5 px-2.5'} py-1 text-left">
                 <img src="./public/icon-192.png" alt="" class="app-brand-icon" style="width:22px;height:22px;border-radius:6px;object-fit:cover;flex-shrink:0;" />
                 ${sidebarCollapsed ? '' : '<span class="text-sm font-bold tracking-tight text-white truncate">MultiPlayer</span>'}
-              </div>
+              </button>
               <button data-action="desktop-home" class="btn-press w-full flex items-center gap-3 px-2.5 py-2 rounded-xl text-sm font-semibold ${
                 desktopView === 'home' ? 'bg-white/10 text-white' : 'text-[var(--text-secondary)] hover:text-white'
               }">
@@ -7333,13 +7536,13 @@ class AudiobookApp {
             ? `
         <footer id="desktopTransportBar" class="desktop-transport-bar h-20 shrink-0 px-4 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between gap-3 lg:gap-4">
           <div class="flex items-center gap-3 w-48 lg:w-64 xl:w-72 min-w-0">
-            <button data-action="open-detail" data-book="${escapeHtml(activeBook.bookKey)}" class="w-12 h-12 rounded-lg overflow-hidden shrink-0">
+            <button data-action="open-now-playing" data-book="${escapeHtml(activeBook.bookKey)}" class="w-12 h-12 rounded-lg overflow-hidden shrink-0">
               ${this._renderCoverImg(activeBook)}
             </button>
-            <div class="min-w-0 flex-1">
+            <button type="button" data-action="open-now-playing" data-book="${escapeHtml(activeBook.bookKey)}" class="min-w-0 flex-1 text-left hover:underline">
               <div class="text-xs font-semibold text-white truncate">${escapeHtml(activeBook.title)}</div>
               <div class="text-[11px] text-[var(--text-secondary)] truncate">${escapeHtml(activeBook.author)}</div>
-            </div>
+            </button>
             <div class="flex items-center gap-1 shrink-0">${this._renderSourceBadges(activeBook, 14)}</div>
             <button data-action="bookmark" aria-label="Bookmark" class="btn-press p-1.5 rounded-full hover:bg-white/10 text-[#1ed760] shrink-0">${ICON_BOOKMARK(16)}</button>
           </div>
@@ -7415,7 +7618,8 @@ class AudiobookApp {
 
   _renderDesktopHome(filtered, activeBook) {
     const continueCard = this._renderContinueFromDeviceCard();
-    if (this.state.filterSource === 'podcasts' && filtered.length === 0) {
+    const isPodcastTab = this.state.filterSource === 'podcasts';
+    if (isPodcastTab && filtered.length === 0) {
       return `${continueCard}${this._renderPodcastEmptyStateCard()}`;
     }
     if (this.books.length === 0) {
@@ -7441,50 +7645,11 @@ class AudiobookApp {
     }
     return `
       ${continueCard}
-      <!-- Quick-Resume Grid -->
-      <div class="ui-view-enter ui-stagger-grid grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-        ${filtered
-          .slice(0, 6)
-          .map(
-            (book) => `
-          <div data-book-key="${escapeHtml(book.bookKey)}" class="library-context-target surface-card rounded-xl flex items-center gap-3 pr-3 overflow-hidden min-w-0 group ${
-              activeBook?.bookKey === book.bookKey ? 'ring-1 ring-[#1ed760]/50' : ''
-            }">
-            <button data-action="open-detail" data-book="${escapeHtml(book.bookKey)}" class="w-16 h-16 shrink-0 overflow-hidden">
-              ${this._renderCoverImg(book)}
-            </button>
-            <button data-action="open-detail" data-book="${escapeHtml(book.bookKey)}" class="min-w-0 flex-1 text-left py-1.5">
-              <div class="text-sm font-semibold text-white clamp-2 leading-tight">${escapeHtml(book.title)}</div>
-              <div class="flex items-center gap-1.5 mt-1 text-[11px] text-[var(--text-secondary)] min-w-0">
-                ${this._renderDownloadedIcon(book, 13)}
-                <span class="truncate min-w-0">${escapeHtml(book.author)}</span>
-                ${this._renderRemoteOriginBadge(book)}${this._renderSourceBadges(book, 12)}
-              </div>
-            </button>
-            <button data-action="play-book" data-book="${escapeHtml(book.bookKey)}" aria-label="Play" class="play-fab w-9 h-9 shrink-0 opacity-90 group-hover:opacity-100">
-              ${activeBook?.bookKey === book.bookKey && this.state.snapshot.playing ? ICON_PAUSE(15) : ICON_PLAY(15)}
-            </button>
-          </div>`
-          )
-          .join('')}
-      </div>
-
       ${this._renderNewEpisodesShelf('desktop')}
 
-      <!-- Jump back in (zero subtitle!) -->
+      <!-- Clean Library / Your Podcasts Grid -->
       <section class="ui-view-enter space-y-3">
-        <h2 class="text-xl font-bold tracking-tight text-white">Jump back in</h2>
-        <div class="ui-stagger-grid grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
-          ${filtered
-            .slice(0, 5)
-            .map((book) => this._renderDesktopShelfCard(book, activeBook))
-            .join('')}
-        </div>
-      </section>
-
-      <!-- Library (zero subtitle!) -->
-      <section class="ui-view-enter space-y-3">
-        <h2 class="text-xl font-bold tracking-tight text-white">Library</h2>
+        <h2 class="text-xl font-bold tracking-tight text-white">${isPodcastTab ? 'Your Podcasts' : 'Library'}</h2>
         <div class="ui-stagger-grid grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-4">
           ${filtered.map((book) => this._renderDesktopShelfCard(book, activeBook)).join('')}
         </div>
@@ -7559,7 +7724,11 @@ class AudiobookApp {
                   : ''
               }
             </div>
-            <h1 class="text-2xl sm:text-3xl font-extrabold text-white clamp-2 leading-tight">${escapeHtml(book.title)}</h1>
+            ${
+              isCurrent
+                ? `<button type="button" data-action="open-now-playing" data-book="${escapeHtml(book.bookKey)}" class="text-left text-2xl sm:text-3xl font-extrabold text-white clamp-2 leading-tight hover:text-[#1ed760] transition-colors">${escapeHtml(book.title)}</button>`
+                : `<h1 class="text-2xl sm:text-3xl font-extrabold text-white clamp-2 leading-tight">${escapeHtml(book.title)}</h1>`
+            }
             <div class="text-sm text-[var(--text-secondary)] truncate">
               ${escapeHtml(book.author)}${!isPodcast && book.narrator ? ` • Narrated by ${escapeHtml(book.narrator)}` : ''}
             </div>
@@ -7615,73 +7784,34 @@ class AudiobookApp {
   }
 
   _renderSearchModalResultsInnerHtml() {
-    const { query, searchFilter = 'all', activeCategory, loading, subscribingId, error, results } =
+    const { query, loading, subscribingId, error, results } =
       this.state.podcastModal || {};
-    const categories = Array.isArray(PODCAST_CATEGORIES) ? PODCAST_CATEGORIES : [];
     const items = Array.isArray(results) ? results : [];
     const q = String(query || '').trim().toLowerCase();
 
-    const showAudiobooks = searchFilter === 'all' || searchFilter === 'audiobooks';
-    const showPodcasts = searchFilter === 'all' || searchFilter === 'podcasts';
-
-    const matchingAudiobooks = showAudiobooks
+    const matchingAudiobooks = q
       ? this.books.filter((b) => {
           if (!b || b.isPodcast || b.sources?.includes('podcast')) return false;
-          if (!q) return true;
           const hay = `${b.title || ''} ${b.author || ''} ${b.narrator || ''} ${b.series || ''}`.toLowerCase();
           return hay.includes(q);
         })
       : [];
 
-    const displayedAudiobooks =
-      searchFilter === 'audiobooks' || q
-        ? matchingAudiobooks.slice(0, 200)
-        : matchingAudiobooks.slice(0, 12);
+    const displayedAudiobooks = matchingAudiobooks.slice(0, 200);
 
-    const matchingFollowedPodcasts =
-      showPodcasts && q
-        ? this.books.filter((b) => {
-            if (!b || !(b.isPodcast || b.sources?.includes('podcast'))) return false;
-            const epTitles = (b.chapters || []).map((c) => c?.title || '').join(' ');
-            const hay = `${b.title || ''} ${b.author || ''} ${epTitles}`.toLowerCase();
-            return hay.includes(q);
-          })
-        : [];
+    const matchingFollowedPodcasts = q
+      ? this.books.filter((b) => {
+          if (!b || !(b.isPodcast || b.sources?.includes('podcast'))) return false;
+          const epTitles = (b.chapters || []).map((c) => c?.title || '').join(' ');
+          const hay = `${b.title || ''} ${b.author || ''} ${epTitles}`.toLowerCase();
+          return hay.includes(q);
+        })
+      : [];
 
-    const filterPill = (id, label) => {
-      const active = searchFilter === id;
-      return `<button type="button" data-action="set-search-filter" data-search-filter="${id}" class="btn-press filter-pill px-3 py-1 rounded-full text-xs font-semibold whitespace-nowrap ${
-        active
-          ? 'bg-[#1ed760] text-[#050506]'
-          : 'surface-card text-[var(--text-secondary)] hover:text-white'
-      }">${label}</button>`;
-    };
+    const hasAnyContent =
+      Boolean(q) || loading || items.length > 0 || matchingAudiobooks.length > 0 || matchingFollowedPodcasts.length > 0;
 
     return `
-      <div class="px-5 py-2.5 border-b border-[var(--border-subtle)] space-y-2.5 shrink-0">
-        <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          ${filterPill('all', 'All')}
-          ${filterPill('audiobooks', 'Audiobooks')}
-          ${filterPill('podcasts', 'Podcasts to Follow')}
-        </div>
-        ${
-          showPodcasts
-            ? `<div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                ${categories
-                  .map((cat) => {
-                    const isActive = !query && activeCategory === cat.id;
-                    return `<button type="button" data-action="select-podcast-category" data-category-id="${escapeHtml(cat.id)}" class="btn-press filter-pill px-3 py-1 rounded-full text-xs font-medium whitespace-nowrap ${
-                      isActive
-                        ? 'bg-[#1ed760]/20 text-[#1ed760] border border-[#1ed760]/40 font-bold'
-                        : 'surface-card text-[var(--text-secondary)] hover:text-white'
-                    }">${escapeHtml(cat.label)}</button>`;
-                  })
-                  .join('')}
-              </div>`
-            : ''
-        }
-      </div>
-
       ${
         error
           ? `<div class="mx-5 mt-3 rounded-xl bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs text-red-300 shrink-0">${escapeHtml(error)}</div>`
@@ -7690,33 +7820,39 @@ class AudiobookApp {
 
       <div class="flex-1 overflow-y-auto p-5 space-y-5">
         ${
-          showAudiobooks
-            ? displayedAudiobooks.length > 0
-              ? `<section class="space-y-2.5">
-                  <div class="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">Audiobooks (${matchingAudiobooks.length})</div>
-                  <div class="ui-stagger-grid grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    ${displayedAudiobooks
-                      .map(
-                        (book) => `
-                      <button type="button" data-action="search-select-book" data-book="${escapeHtml(book.bookKey)}" class="btn-press surface-card rounded-2xl p-2.5 flex items-center gap-3 text-left overflow-hidden min-w-0 hover:border-[#1ed760]/40">
-                        <div class="w-12 h-12 rounded-xl overflow-hidden shrink-0 bg-black/30">
-                          ${this._renderCoverImg(book)}
+          !hasAnyContent
+            ? `<div class="py-12 flex flex-col items-center justify-center text-center space-y-2">
+                <div class="w-11 h-11 rounded-2xl bg-white/5 border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text-muted)]">
+                  ${ICON_SEARCH(20)}
+                </div>
+                <div class="text-sm font-semibold text-white">Search your library &amp; podcasts</div>
+                <p class="text-xs text-[var(--text-secondary)] max-w-xs">Type a title, author, host, or topic to search audiobooks, followed podcasts, and live podcasts together.</p>
+              </div>`
+            : `
+        ${
+          displayedAudiobooks.length > 0
+            ? `<section class="space-y-2.5">
+                <div class="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">Audiobooks (${matchingAudiobooks.length})</div>
+                <div class="ui-stagger-grid grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  ${displayedAudiobooks
+                    .map(
+                      (book) => `
+                    <button type="button" data-action="search-select-book" data-book="${escapeHtml(book.bookKey)}" class="btn-press surface-card rounded-2xl p-2.5 flex items-center gap-3 text-left overflow-hidden min-w-0 hover:border-[#1ed760]/40">
+                      <div class="w-12 h-12 rounded-xl overflow-hidden shrink-0 bg-black/30">
+                        ${this._renderCoverImg(book)}
+                      </div>
+                      <div class="min-w-0 flex-1 space-y-0.5">
+                        <div class="text-xs sm:text-sm font-bold text-white truncate">${escapeHtml(book.title)}</div>
+                        <div class="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] min-w-0">
+                          ${this._renderDownloadedIcon(book, 12)}
+                          <span class="truncate">${escapeHtml(book.author || book.series || 'Audiobook')}</span>
                         </div>
-                        <div class="min-w-0 flex-1 space-y-0.5">
-                          <div class="text-xs sm:text-sm font-bold text-white truncate">${escapeHtml(book.title)}</div>
-                          <div class="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] min-w-0">
-                            ${this._renderDownloadedIcon(book, 12)}
-                            <span class="truncate">${escapeHtml(book.author || book.series || 'Audiobook')}</span>
-                          </div>
-                        </div>
-                      </button>`
-                      )
-                      .join('')}
-                  </div>
-                </section>`
-              : searchFilter === 'audiobooks'
-                ? `<div class="py-10 text-center text-xs text-[var(--text-secondary)]">${q ? `No audiobooks match '${escapeHtml(query)}'.` : 'No audiobooks in your library yet.'}</div>`
-                : ''
+                      </div>
+                    </button>`
+                    )
+                    .join('')}
+                </div>
+              </section>`
             : ''
         }
 
@@ -7745,16 +7881,16 @@ class AudiobookApp {
         }
 
         ${
-          showPodcasts
+          loading || items.length > 0 || q
             ? `<section class="space-y-2.5">
-                <div class="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">Podcasts to Follow</div>
+                <div class="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">Live Podcasts</div>
                 ${
                   loading && items.length === 0
-                    ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${Array.from({ length: 6 })
-                        .map(() => `<div class="h-24 rounded-2xl surface-card animate-pulse"></div>`)
+                    ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">${Array.from({ length: 4 })
+                        .map(() => `<div class="h-20 rounded-2xl surface-card animate-pulse"></div>`)
                         .join('')}</div>`
                     : items.length === 0
-                      ? `<div class="py-10 text-center text-xs text-[var(--text-secondary)]">No matching podcasts found.</div>`
+                      ? `<div class="py-6 text-center text-xs text-[var(--text-secondary)]">No matching podcasts found.</div>`
                       : `<div class="ui-stagger-grid grid grid-cols-1 sm:grid-cols-2 gap-3">
                           ${items
                             .map((item, idx) => {
@@ -7771,15 +7907,12 @@ class AudiobookApp {
                                 <div class="surface-card rounded-2xl p-3 flex items-center gap-3 overflow-hidden min-w-0 ${
                                   existing ? 'border border-[#1ed760]/40' : ''
                                 }">
-                                  <div class="w-16 h-16 rounded-xl overflow-hidden shrink-0 bg-black/30">
+                                  <div class="w-14 h-14 rounded-xl overflow-hidden shrink-0 bg-black/30">
                                     ${this._renderCoverImg(coverBook)}
                                   </div>
-                                  <div class="min-w-0 flex-1 space-y-1">
+                                  <div class="min-w-0 flex-1 space-y-0.5">
                                     <div class="text-sm font-bold text-white truncate">${escapeHtml(item.title || 'Podcast')}</div>
                                     <div class="text-xs text-[var(--text-secondary)] truncate">${escapeHtml(item.author || 'Podcast')}</div>
-                                    <div class="flex items-center gap-1.5 min-w-0">
-                                      <span class="px-2 py-0.5 rounded-full bg-white/5 border border-[var(--border-subtle)] text-[10px] font-medium text-[var(--text-secondary)] truncate">${escapeHtml(item.genre || 'Podcast')}</span>
-                                    </div>
                                   </div>
                                   <button type="button" data-action="subscribe-podcast" data-podcast-index="${idx}" ${isSubscribing ? 'disabled' : ''} class="btn-press px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 ${
                                     existing
@@ -7796,6 +7929,7 @@ class AudiobookApp {
                 }
               </section>`
             : ''
+        }`
         }
       </div>
     `;
@@ -7901,7 +8035,7 @@ class AudiobookApp {
 
   _getDriveOverlaySignature() {
     const { open, folderId, token, loading, error } = this.state.driveModal;
-    const hasToken = Boolean(token || this.syncService.getGoogleAccessToken());
+    const driveUiState = this._getDriveConnectionUiState();
     const driveStats = this._getDriveSyncedBooksStats();
     return JSON.stringify({
       open: Boolean(open),
@@ -7909,7 +8043,7 @@ class AudiobookApp {
       token: token || '',
       loading: Boolean(loading),
       error: error || '',
-      hasToken,
+      driveUiState,
       totalDriveCount: loading ? 0 : driveStats.totalDriveCount
     });
   }
@@ -8103,6 +8237,9 @@ class AudiobookApp {
       authOrLayoutChanged ||
       prevMeta.desktopView !== nextMeta.desktopView ||
       prevMeta.detailBookKey !== nextMeta.detailBookKey;
+    const mobileDetailChanged =
+      authOrLayoutChanged ||
+      (prevMeta.mobileDetailBookKey || null) !== (nextMeta.mobileDetailBookKey || null);
     const activeBookChanged = authOrLayoutChanged || prevMeta.activeBookKey !== nextMeta.activeBookKey;
     const mobileSheetNewlyOpened = Boolean(!prevMeta?.mobileSheetOpen && nextMeta.mobileSheetOpen);
 
@@ -8116,7 +8253,10 @@ class AudiobookApp {
     };
 
     setTop('book-list', filterChanged ? 0 : scrollSnap.bookListTop);
-    setTop('mobileMainScroll', filterOrSearchChanged ? 0 : scrollSnap.mobileMainTop);
+    setTop(
+      'mobileMainScroll',
+      filterOrSearchChanged || mobileDetailChanged ? 0 : scrollSnap.mobileMainTop
+    );
     setTop('desktopMainScroll', detailChanged ? 0 : scrollSnap.desktopMainTop);
     setTop('desktopRightScroll', activeBookChanged ? 0 : scrollSnap.desktopRightTop);
     setLeft('mobileJumpStrip', filterOrSearchChanged ? 0 : scrollSnap.mobileJumpLeft);
@@ -8185,6 +8325,23 @@ class AudiobookApp {
           );
           if (targetIdx > 0) {
             this._scrollPodcastRowInstant(mainLayer, 'desktopMainScroll', targetIdx);
+          }
+        }
+      }
+    } else if (nextMeta.layoutMode === 'android' && nextMeta.mobileDetailBookKey && !nextMeta.mobileSheetOpen) {
+      const mobileDetailChanged =
+        authOrLayoutChanged ||
+        (prevMeta?.mobileDetailBookKey || null) !== (nextMeta.mobileDetailBookKey || null);
+      if (mobileDetailChanged) {
+        const detailBook = this.books.find((b) => b.bookKey === nextMeta.mobileDetailBookKey);
+        if (detailBook && (detailBook.isPodcast || detailBook.sources?.includes('podcast'))) {
+          const activeBook = this.getActiveBook();
+          const targetIdx = this._getPodcastTargetChapterIndex(
+            detailBook,
+            activeBook?.bookKey === detailBook.bookKey
+          );
+          if (targetIdx > 0) {
+            this._scrollPodcastRowInstant(mainLayer, 'mobileMainScroll', targetIdx);
           }
         }
       }
@@ -8293,6 +8450,7 @@ class AudiobookApp {
         layoutMode: this.state.layoutMode,
         desktopView: this.state.desktopView,
         detailBookKey: this.state.detailBookKey,
+        mobileDetailBookKey: null,
         activeBookKey: this.state.activeBookKey,
         filterSource: this.state.filterSource,
         searchQuery: this.state.searchQuery,
@@ -8321,6 +8479,7 @@ class AudiobookApp {
         layoutMode,
         desktopView: this.state.desktopView,
         detailBookKey: this.state.detailBookKey,
+        mobileDetailBookKey: this.state.mobileDetailBookKey || null,
         activeBookKey: this.state.activeBookKey,
         filterSource: this.state.filterSource,
         searchQuery: this.state.searchQuery,
@@ -8332,7 +8491,9 @@ class AudiobookApp {
 
     const desktopViewKey =
       nextViewMeta.layoutMode === 'desktop' ? nextViewMeta.desktopView : 'home';
-    const nextViewSignature = `${isLoggedIn}:${nextViewMeta.layoutMode}:${desktopViewKey}:${nextViewMeta.filterSource}:${Boolean(nextViewMeta.mobileSheetOpen)}:${Boolean(this._initializingAuth)}`;
+    const mobileDetailKey =
+      nextViewMeta.layoutMode === 'android' && nextViewMeta.mobileDetailBookKey ? 'detail' : 'home';
+    const nextViewSignature = `${isLoggedIn}:${nextViewMeta.layoutMode}:${desktopViewKey}:${mobileDetailKey}:${nextViewMeta.filterSource}:${Boolean(nextViewMeta.mobileSheetOpen)}:${Boolean(this._initializingAuth)}`;
     const sameMainView =
       this._lastMainViewSignature !== null && this._lastMainViewSignature === nextViewSignature;
     const renderedBodyView = sameMainView ? this._applyNoEnterAnimHtml(bodyView) : bodyView;
@@ -8711,6 +8872,49 @@ class AudiobookApp {
             }
             break;
           }
+          case 'go-home': {
+            if (this._podcastSearchDebounceTimer) {
+              clearTimeout(this._podcastSearchDebounceTimer);
+              this._podcastSearchDebounceTimer = null;
+            }
+            this.state.mobileSheetOpen = false;
+            this.state.mobileDetailBookKey = null;
+            this.state.detailBookKey = null;
+            this.state.desktopView = 'home';
+            this.state.profileOpen = false;
+            this.state.settingsModalOpen = false;
+            this.state.devicesModalOpen = false;
+            this.state.contextMenu = null;
+            this.state.coverModal.open = false;
+            this.state.driveModal.open = false;
+            this.state.podcastModal.open = false;
+            this.state.podcastModal.loading = false;
+            if (this._isAndroidOrMobileViewport() || this.state.layoutMode === 'android') {
+              this.render();
+            } else {
+              this._runWithViewTransition(() => this.render());
+            }
+            break;
+          }
+          case 'open-now-playing': {
+            const key = el.dataset.book || this.state.activeBookKey;
+            if (key) {
+              this.state.detailBookKey = key;
+            }
+            this.state.desktopView = 'detail';
+            this.state.rightPanelOpen = true;
+            this._runWithViewTransition(() => this.render());
+            if (key) {
+              void this._enrichSingleBookInBackground(key);
+            }
+            break;
+          }
+          case 'close-mobile-detail': {
+            this.state.mobileDetailBookKey = null;
+            this.state.detailBookKey = null;
+            this.render();
+            break;
+          }
           case 'open-detail': {
             const key = el.dataset.book;
             this.state.detailBookKey = key;
@@ -8719,10 +8923,9 @@ class AudiobookApp {
               this.state.layoutMode === 'android' ||
               this.state.layoutMode === 'mobile';
             if (isMobile) {
-              void this.selectBook(key, false).then(() => {
-                this.state.mobileSheetOpen = true;
-                this.render();
-              });
+              this.state.mobileSheetOpen = false;
+              this.state.mobileDetailBookKey = key;
+              this.render();
             } else {
               this.state.desktopView = 'detail';
               this._runWithViewTransition(() => this.render());
@@ -8845,6 +9048,12 @@ class AudiobookApp {
           }
           case 'set-filter': {
             this.state.filterSource = el.dataset.filter || 'all';
+            if (this.state.mobileDetailBookKey) {
+              this.state.mobileDetailBookKey = null;
+              if (this._isAndroidOrMobileViewport() || this.state.layoutMode === 'android') {
+                this.state.detailBookKey = null;
+              }
+            }
             this._runWithViewTransition(() => this.render());
             break;
           }
@@ -8870,7 +9079,9 @@ class AudiobookApp {
           }
           case 'close-mobile-sheet': {
             this.state.mobileSheetOpen = false;
-            this.state.detailBookKey = null;
+            if (!this.state.mobileDetailBookKey) {
+              this.state.detailBookKey = null;
+            }
             this.render();
             break;
           }
@@ -8952,7 +9163,10 @@ class AudiobookApp {
             break;
           }
           case 'login-google': {
-            void this.handleGoogleOAuth();
+            void this.handleGoogleOAuth({
+              forceConsent: Boolean(this.syncService?.needsDriveConsent),
+              hint: this.user?.email || ''
+            });
             break;
           }
           case 'login-local': {

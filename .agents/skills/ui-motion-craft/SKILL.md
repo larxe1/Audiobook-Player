@@ -18,19 +18,25 @@ description: Unified Design, UX, Progressive Disclosure, True Black Palette, Con
 ---
 
 ## 2. Progressive Disclosure & Uncluttered Navigation
-- **2-Way Library Division**: Keep the main library filter cleanly divided into **`Audiobooks`** and **`Podcasts`** (no `Local`, `Drive`, `Downloaded`, or `Series` toggle pills).
+- **2-Way Library Division & Zero-Redundancy Homepage**: Keep the main library filter cleanly divided into **`Audiobooks`** and **`Podcasts`** (no `Local`, `Drive`, `Downloaded`, or `Series` toggle pills). Never duplicate items on the homepage with a top Quick-Resume grid or a `"Jump back in"` strip: `Audiobooks` shows only the live Continue Listening pill (when another device is actively open within 2 minutes) plus one clean **Library** section; `Podcasts` shows the live Continue Listening pill (when applicable), **New Episodes** (latest 1 episode per podcast), and one **Your Podcasts** section.
+- **Intuitive Home / Detail / Player Navigation & Persistent Mobile Mini-Player**:
+  - Top-left **`MultiPlayer`** brand is clickable (`go-home`) on both Mobile and Desktop to close overlays/detail/sheets and return cleanly to Home.
+  - On Mobile, tapping a book/podcast card opens `#mobileDetailView` inside `#mobileMainScroll` **above the always-visible docked `#mobileMiniPlayerDock`** without interrupting playback; each card keeps a dedicated Play/Pause button. Clicking the currently playing title or `"Open Player"` pill jumps directly to the full-screen player (`#mobileSheetScroll`), and clicking the title inside `#mobileSheetScroll` opens `#mobileDetailView` with the mini-player docked below.
+  - On Desktop, clicking the `#desktopTransportBar` title/author opens Detail and ensures the right **Now Playing** panel is open; clicking the currently playing title inside Detail opens the right panel.
 - **Series Folders Collapsed by Default**: Keep series grouping always active, with all series folders collapsed/compressed by default until explicitly expanded by the user.
 - **Tuck Rarely Used Actions into `Settings > Advanced Settings`**:
   - Keep `Devices` and `Settings` in the Profile Avatar menu (never place standalone `Devices` or `Wipe` buttons in the Mobile header or Desktop transport bar).
+  - Keep the top-level **Google Drive** card in Settings with live connection status (`Connected` / `Reconnect Needed` / `Not Connected`), **Auto-Sync** toggle, and always-visible **Connect / Reconnect Google Drive** + **Sync Now** controls. Also always show the Google Drive Connect/Reconnect button inside the Sync modal (`!loading`), with manual token entry tucked inside a collapsed `<details>`.
   - Tuck `Add Local Folder`, `Add Audio Files`, `Sync Google Drive`, `Search Cover Images`, `Auto-Match Tags`, and `Wipe Synced Files` inside **`Settings > Advanced Settings`** rather than crowding the Profile popover or library headers.
 - **No Inline Notification Shade Toggle**: Do not place a `>` notification-shade toggle in the mobile top header; the mini/shade player lives in the OS notification bar and bottom transport bar.
-- **Compact Continue Listening Pill**: Render the remote handoff prompt as a compact single-line pill whose `X` dismissal persists in `localStorage` by `deviceId:bookKey` (immune to heartbeat timestamps and page reloads).
+- **Live-Presence Continue Listening Pill**: Show the compact single-line remote handoff pill only when a remote device is genuinely open/live (`isActivePlayer || isPlaying` and `lastSeenAt` within 2 minutes). Its `X` dismissal persists in `localStorage` by `deviceId:bookKey` (immune to heartbeat timestamps and page reloads).
 
 ---
 
-## 3. Unified `🔍` Search & Android Keystroke Stability
-- Use a unified **`🔍` Search** trigger and modal with filter pills: **`All`**, **`Audiobooks`**, and **`Podcasts to Follow`**.
-- **In-Place Results Updates (No Keyboard Pop-In/Out)**: When typing in `#podcastSearchInput` or transitioning `loading: true -> false`, update **only** the inner results region (`#searchModalResultsRegion`) when the modal is already open. Never replace the `<input>` DOM node or `.modal-backdrop` on keystrokes.
+## 3. Unified Category-Free `🔍` Search & Android Keystroke Stability
+- Use a unified **`🔍` Search** trigger and modal with **no** filter pill bar (`All` / `Audiobooks` / `Podcasts to Follow`), **no** category chips (`Trending`, `Tech & AI`, etc.), and **no** genre badges on podcast cards.
+- Opening Search with an empty query shows a clean empty-query prompt without auto-fetching trending podcasts; typing searches **Audiobooks**, **Followed Podcasts**, and **Live Podcasts** together.
+- **In-Place Results Updates (No Keyboard Pop-In/Out)**: When typing in `#podcastSearchInput` or transitioning `loading: true -> false`, update **only** the inner results region (`#podcastModalResultsRegion`) when the modal is already open. Never replace the `<input>` DOM node or `.modal-backdrop` on keystrokes.
 
 ---
 

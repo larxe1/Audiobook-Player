@@ -585,6 +585,10 @@ input[type="range"]::-moz-range-thumb {
   z-index: 20;
 }
 
+#mobileDetailView {
+  padding-bottom: 1.5rem;
+}
+
 /* Mobile Safe Area & Scrollbar Utilities */
 .mobile-safe-top {
   padding-top: calc(0.75rem + max(env(safe-area-inset-top, 0px), var(--android-safe-top, 0px))) !important;

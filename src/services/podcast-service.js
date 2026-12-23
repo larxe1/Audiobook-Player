@@ -229,6 +229,95 @@ export function hashFeedUrl(feedUrl = '') {
   return `${slugPart}${hashPart}`.toLowerCase() || 'podcast0';
 }
 
+const PODCAST_TRACKER_PREFIX_PATTERNS = [
+  /^(?:www\.)?podtrac\.com\/pts\/redirect\.(?:mp3|m4a|ogg|aac)\//i,
+  /^dts\.podtrac\.com\/redirect[^/]*\//i,
+  /^tracking\.swap\.fm\/track\/[^/]+\//i,
+  /^mgln\.ai\/e\/[^/]+\//i,
+  /^pdst\.fm\/e\//i,
+  /^chtbl\.com\/track\/[^/]+\//i,
+  /^chrt\.fm\/track\/[^/]+\//i,
+  /^pscrb\.fm\/rss\/p\//i,
+  /^op3\.dev\/e(?:,[^/]+)?\//i,
+  /^prfx\.byspotify\.com\/e\//i,
+  /^claritaspod\.com\/measure\//i,
+  /^pfx\.vpixl\.com\/[^/]+\//i,
+  /^arttrk\.com\/p\/[^/]+\//i,
+];
+
+/**
+ * Recursively strips chained podcast analytics/tracking redirect prefixes and returns
+ * the unwrapped `https://...` direct CDN URL, or returns the trimmed input unchanged
+ * if no tracker prefix matches.
+ *
+ * @param {string} [rawUrl='']
+ * @returns {string}
+ */
+export function unwrapPodcastTrackingUrl(rawUrl = '') {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  let rest = trimmed.replace(/^https?:\/\//i, '');
+  let stripped = false;
+
+  for (let i = 0; i < 16; i += 1) {
+    const normalizedRest = rest.replace(/^https?:\/{1,2}/i, '').replace(/^\/+/, '');
+    let matchedPrefixLen = 0;
+    for (const pattern of PODCAST_TRACKER_PREFIX_PATTERNS) {
+      const m = normalizedRest.match(pattern);
+      if (m && m[0]) {
+        matchedPrefixLen = m[0].length;
+        break;
+      }
+    }
+    if (!matchedPrefixLen) break;
+
+    const nextCandidate = normalizedRest.slice(matchedPrefixLen).replace(/^\/+/, '');
+    const candidateWithoutScheme = nextCandidate.replace(/^https?:\/{1,2}/i, '').replace(/^\/+/, '');
+    if (!/^[a-z0-9.-]+\.[a-z]{2,}(?:\/|\?|$)/i.test(candidateWithoutScheme)) {
+      break;
+    }
+
+    rest = candidateWithoutScheme;
+    stripped = true;
+  }
+
+  if (!stripped) {
+    return trimmed;
+  }
+
+  const finalRest = rest.replace(/^https?:\/{1,2}/i, '').replace(/^\/+/, '');
+  return `https://${finalRest}`;
+}
+
+/**
+ * Builds a deduplicated, ordered list of candidate podcast audio URLs:
+ * `[unwrappedHttpsUrl, originalHttpsUrl, originalUrl]`.
+ * Direct unwrapped HTTPS is tried first to bypass DNS ad-blockers & multi-hop redirects,
+ * falling back to the original wrapped URL if a dynamic-ad host requires the wrapper.
+ *
+ * @param {string} [rawUrl='']
+ * @returns {string[]}
+ */
+export function buildPodcastAudioFallbackUrls(rawUrl = '') {
+  const originalUrl = String(rawUrl || '').trim();
+  if (!originalUrl) return [];
+
+  const unwrapped = unwrapPodcastTrackingUrl(originalUrl);
+  const unwrappedHttpsUrl = unwrapped.replace(/^http:\/\//i, 'https://');
+  const originalHttpsUrl = originalUrl.replace(/^http:\/\//i, 'https://');
+
+  const candidates = [];
+  for (const url of [unwrappedHttpsUrl, originalHttpsUrl, originalUrl]) {
+    if (url && !candidates.includes(url)) {
+      candidates.push(url);
+    }
+  }
+  return candidates;
+}
+
 function normalizeFeedUrlKey(url = '') {
   return String(url || '')
     .trim()
