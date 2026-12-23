@@ -703,3 +703,74 @@ test('Tauri _driveFetch 401 triggers _trySilentGoogleRefresh and retries appData
 
   sync.destroy();
 });
+
+test('_trySilentGoogleRefresh prioritizes refreshGoogleTokenViaServer ahead of cross-device envelope, Tauri/Android WebView, and iframe', async () => {
+  let tauriInvoked = false;
+  let settingsFetched = false;
+  let serverRefreshCalls = 0;
+
+  const fakeTauriWindow = {
+    location: { origin: 'https://tauri.localhost', protocol: 'https:' },
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd) => {
+        if (cmd === 'desktop_start_google_oauth' || cmd === 'desktop_poll_google_oauth') {
+          tauriInvoked = true;
+          return { status: 'success', accessToken: 'ya29.should_not_use_webview' };
+        }
+        return true;
+      }
+    }
+  };
+
+  const sync = new SupabaseSyncService({
+    storage: createMemoryStorage(),
+    windowObj: fakeTauriWindow,
+    navigatorObj: { onLine: true, userAgent: 'Windows NT 10.0' },
+    BroadcastChannelImpl: null,
+    WebSocketImpl: null,
+    fetchImpl: async (url, init = {}) => {
+      if (url.includes('/functions/v1/google-drive-auth')) {
+        const body = JSON.parse(init.body);
+        if (body.action === 'refresh') {
+          serverRefreshCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                ok: true,
+                access_token: 'ya29.server_priority_token',
+                expires_in: 3600,
+                obtained_at: Date.now(),
+                has_refresh_token: true
+              };
+            }
+          };
+        }
+      }
+      if (url.includes('/rest/v1/audiobook_user_settings')) {
+        settingsFetched = true;
+        return { ok: true, status: 200, async text() { return '[]'; } };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }
+  });
+
+  sync.setSession({
+    access_token: 'supa-jwt-priority',
+    auth_mode: 'google_oauth',
+    provider_token: 'ya29.expired_local',
+    googleTokenObtainedAt: Date.now() - 60 * 60 * 1000,
+    hasServerDriveRefresh: true,
+    user: { id: 'u-prio-1', email: 'prio@gmail.com' }
+  });
+
+  const ok = await sync._trySilentGoogleRefresh({ force: true });
+  assert.equal(ok, true);
+  assert.equal(serverRefreshCalls, 1);
+  assert.equal(sync.getGoogleAccessToken(), 'ya29.server_priority_token');
+  assert.equal(settingsFetched, false, 'cross-device envelope must NOT be queried when server refresh succeeds');
+  assert.equal(tauriInvoked, false, 'Tauri WebView silent refresh must NOT run when server refresh succeeds');
+
+  sync.destroy();
+});

@@ -49,6 +49,7 @@ public class AudiobookOAuthBridge {
     private static final String REDIRECT_PREFIX = "com.audiobook.player://oauth";
     private static final long SILENT_OAUTH_TIMEOUT_MS = 6000L;
     private static final String DEFAULT_PROMPT = "select_account";
+    private static final String DEFAULT_CODE_PROMPT = "select_account consent";
     private static final String PREFS_NAME = "audiobook_auth_prefs";
     private static final String KEY_AUTH_SESSION = "auth_session_v1";
     private static final String KEY_DEVICE_ID = "device_id_v1";
@@ -131,6 +132,78 @@ public class AudiobookOAuthBridge {
                         activity.startActivity(fallbackIntent);
                     } catch (Exception fallbackError) {
                         storeAndDispatchResult(
+                            null,
+                            "custom_tabs_launch_failed",
+                            fallbackError.getMessage(),
+                            safeState
+                        );
+                    }
+                }
+            }
+        );
+    }
+
+    @JavascriptInterface
+    public void startGoogleOAuthCode(
+        String clientId,
+        String scope,
+        String loginHint,
+        String state,
+        String redirectUri,
+        String prompt
+    ) {
+        synchronized (this) {
+            pendingResultJson = null;
+        }
+
+        String safeClientId = clientId != null ? clientId.trim() : "";
+        String safeScope = (scope != null && !scope.trim().isEmpty()) ? scope.trim() : DEFAULT_SCOPE;
+        String safeRedirectUri =
+            (redirectUri != null && !redirectUri.trim().isEmpty())
+                ? redirectUri.trim()
+                : DEFAULT_REDIRECT_URI;
+        String safeState = state != null ? state.trim() : "";
+        String safeHint = loginHint != null ? loginHint.trim() : "";
+        String safePrompt = normalizeCodePrompt(prompt);
+
+        Uri.Builder builder = Uri.parse("https://accounts.google.com/o/oauth2/v2/auth")
+            .buildUpon()
+            .appendQueryParameter("client_id", safeClientId)
+            .appendQueryParameter("redirect_uri", safeRedirectUri)
+            .appendQueryParameter("response_type", "code")
+            .appendQueryParameter("access_type", "offline")
+            .appendQueryParameter("scope", safeScope)
+            .appendQueryParameter("include_granted_scopes", "true")
+            .appendQueryParameter("prompt", safePrompt);
+
+        if (!safeState.isEmpty()) {
+            builder.appendQueryParameter("state", safeState);
+        }
+        if (!safeHint.isEmpty()) {
+            builder.appendQueryParameter("login_hint", safeHint);
+        }
+
+        final Uri authUri = builder.build();
+        activity.runOnUiThread(
+            () -> {
+                try {
+                    CustomTabColorSchemeParams colorParams =
+                        new CustomTabColorSchemeParams.Builder()
+                            .setToolbarColor(Color.parseColor("#060911"))
+                            .build();
+                    CustomTabsIntent customTabsIntent =
+                        new CustomTabsIntent.Builder()
+                            .setDefaultColorSchemeParams(colorParams)
+                            .setShowTitle(true)
+                            .build();
+                    customTabsIntent.launchUrl(activity, authUri);
+                } catch (Exception primaryError) {
+                    try {
+                        Intent fallbackIntent = new Intent(Intent.ACTION_VIEW, authUri);
+                        activity.startActivity(fallbackIntent);
+                    } catch (Exception fallbackError) {
+                        storeAndDispatchResult(
+                            null,
                             null,
                             "custom_tabs_launch_failed",
                             fallbackError.getMessage(),
@@ -479,20 +552,23 @@ public class AudiobookOAuthBridge {
         parseFormEncoded(data.getEncodedFragment(), params);
 
         String accessToken = params.get("access_token");
+        String code = params.get("code");
         String error = params.get("error");
         String errorDescription = params.get("error_description");
         String state = params.get("state");
 
-        if ((accessToken == null || accessToken.isEmpty()) && (error == null || error.isEmpty())) {
+        boolean hasAccessToken = accessToken != null && !accessToken.isEmpty();
+        boolean hasCode = code != null && !code.isEmpty();
+        if (!hasAccessToken && !hasCode && (error == null || error.isEmpty())) {
             error = "missing_token";
-            errorDescription = "Google OAuth callback did not include an access token.";
+            errorDescription = "Google OAuth callback did not include an access token or authorization code.";
         }
 
-        if (accessToken != null && !accessToken.isEmpty()) {
+        if (hasAccessToken) {
             persistRefreshedGoogleToken(accessToken);
         }
 
-        storeAndDispatchResult(accessToken, error, errorDescription, state);
+        storeAndDispatchResult(accessToken, code, error, errorDescription, state);
         return true;
     }
 
@@ -538,10 +614,23 @@ public class AudiobookOAuthBridge {
         String errorDescription,
         String state
     ) {
+        storeAndDispatchResult(accessToken, null, error, errorDescription, state);
+    }
+
+    private void storeAndDispatchResult(
+        String accessToken,
+        String code,
+        String error,
+        String errorDescription,
+        String state
+    ) {
         JSONObject payload = new JSONObject();
         try {
             if (accessToken != null && !accessToken.isEmpty()) {
                 payload.put("access_token", accessToken);
+            }
+            if (code != null && !code.isEmpty()) {
+                payload.put("code", code);
             }
             if (error != null && !error.isEmpty()) {
                 payload.put("error", error);
@@ -616,6 +705,20 @@ public class AudiobookOAuthBridge {
             return lower;
         }
         return DEFAULT_PROMPT;
+    }
+
+    private static String normalizeCodePrompt(String prompt) {
+        if (prompt == null || prompt.trim().isEmpty()) {
+            return DEFAULT_CODE_PROMPT;
+        }
+        String normalized = prompt.trim().replaceAll("\\s+", " ");
+        String lower = normalized.toLowerCase(Locale.US);
+        if ("select_account".equals(lower)
+            || "select_account consent".equals(lower)
+            || "consent".equals(lower)) {
+            return lower;
+        }
+        return DEFAULT_CODE_PROMPT;
     }
 
     private static String urlDecode(String value) {

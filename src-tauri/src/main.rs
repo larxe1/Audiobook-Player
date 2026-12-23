@@ -24,6 +24,7 @@ struct AppState {
     oauth_path: PathBuf,
     session_path: PathBuf,
     oauth_token: Arc<Mutex<Option<String>>>,
+    oauth_code: Arc<Mutex<Option<String>>>,
     oauth_status: Arc<Mutex<String>>,
     oauth_attempt_id: Arc<AtomicU64>,
 }
@@ -33,6 +34,8 @@ struct OAuthPollResponse {
     status: String,
     #[serde(rename = "accessToken")]
     access_token: Option<String>,
+    #[serde(rename = "authCode")]
+    auth_code: Option<String>,
     #[serde(rename = "attemptId")]
     attempt_id: Option<u64>,
 }
@@ -106,6 +109,34 @@ fn extract_ya29_token(s: &str) -> Option<String> {
     None
 }
 
+fn extract_oauth_code(url_str: &str) -> Option<String> {
+    if url_str.contains("__tauri_oauth_error") {
+        return None;
+    }
+    let parsed = tauri::Url::parse(url_str).ok()?;
+    let is_oauth_callback = parsed.path().ends_with("/oauth-callback.html")
+        || parsed.path() == "oauth-callback.html";
+    let is_loopback_bridge = parsed.host_str() == Some("127.0.0.1")
+        && parsed.port() == Some(19877)
+        && parsed.path() == "/__tauri_oauth";
+    if !is_oauth_callback && !is_loopback_bridge {
+        return None;
+    }
+    let mut found_code: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "error" && !v.trim().is_empty() {
+            return None;
+        }
+        if k == "code" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("ya29.") {
+                found_code = Some(trimmed.to_string());
+            }
+        }
+    }
+    found_code
+}
+
 fn url_encode_param(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {
@@ -158,6 +189,16 @@ const OAUTH_INIT_SCRIPT: &str = r#"
     } catch (e) {}
   }
 
+  function reportCode(code) {
+    if (!code || window.__TAURI_TOKEN_SENT__) return;
+    var clean = String(code).trim();
+    if (!clean || clean.indexOf('ya29.') === 0) return;
+    window.__TAURI_TOKEN_SENT__ = true;
+    try {
+      window.location.replace('http://127.0.0.1:19877/__tauri_oauth?code=' + encodeURIComponent(clean));
+    } catch (e) {}
+  }
+
   function reportError(err) {
     if (window.__TAURI_TOKEN_SENT__) return;
     window.__TAURI_TOKEN_SENT__ = true;
@@ -175,6 +216,9 @@ const OAUTH_INIT_SCRIPT: &str = r#"
       } else if (typeof val === 'object') {
         if (val.access_token && typeof val.access_token === 'string') {
           s = val.access_token;
+        } else if (val.code && typeof val.code === 'string' && !val.error) {
+          reportCode(val.code);
+          return true;
         } else {
           try { s = JSON.stringify(val); } catch (e) {}
         }
@@ -184,6 +228,26 @@ const OAUTH_INIT_SCRIPT: &str = r#"
       if (m && m[0] && m[0].length > 20) {
         reportToken(m[0]);
         return true;
+      }
+      var isCallbackPath = false;
+      try {
+        isCallbackPath = (window.location && window.location.pathname || '').indexOf('oauth-callback.html') !== -1;
+      } catch (e) {}
+      if (
+        s.indexOf('accounts.google.com') === -1 &&
+        s.indexOf('error=') === -1 &&
+        (s.indexOf('oauth-callback.html') !== -1 || (isCallbackPath && (s.indexOf('?code=') !== -1 || s.indexOf('&code=') !== -1)))
+      ) {
+        var qIdx = s.indexOf('?');
+        var queryStr = qIdx !== -1 ? s.slice(qIdx + 1).split('#')[0] : s.replace(/^\?/, '');
+        try {
+          var sp = new URLSearchParams(queryStr);
+          var codeVal = sp.get('code');
+          if (codeVal && !sp.get('error') && codeVal.indexOf('ya29.') !== 0) {
+            reportCode(codeVal);
+            return true;
+          }
+        } catch (e) {}
       }
       if (
         s.indexOf('interaction_required') !== -1 ||
@@ -244,11 +308,17 @@ async fn desktop_start_google_oauth(
     login_hint: Option<String>,
     force_refresh: Option<bool>,
     force_consent: Option<bool>,
+    use_code_flow: Option<bool>,
 ) -> Result<OAuthPollResponse, String> {
     let is_consent = force_consent.unwrap_or(false);
     let is_silent = silent.unwrap_or(false) && !is_consent;
+    let is_code_flow = use_code_flow.unwrap_or(false) && !is_silent;
     let is_force = force_refresh.unwrap_or(false);
     let my_attempt_id = state.oauth_attempt_id.fetch_add(1, Ordering::SeqCst) + 1;
+
+    if let Ok(mut c) = state.oauth_code.lock() {
+        *c = None;
+    }
 
     if is_silent && !is_force {
         if let Some(saved) = load_saved_oauth_token(&state.oauth_path) {
@@ -261,6 +331,7 @@ async fn desktop_start_google_oauth(
             return Ok(OAuthPollResponse {
                 status: "success".into(),
                 access_token: Some(saved),
+                auth_code: None,
                 attempt_id: Some(my_attempt_id),
             });
         }
@@ -286,10 +357,15 @@ async fn desktop_start_google_oauth(
 
     let prompt_param = if is_silent {
         "none"
-    } else if is_consent {
+    } else if is_code_flow || is_consent {
         "select_account%20consent"
     } else {
         "select_account"
+    };
+    let response_clause = if is_code_flow {
+        "response_type=code&access_type=offline"
+    } else {
+        "response_type=token"
     };
     let hint_clause = if hint_email.is_empty() {
         String::new()
@@ -299,17 +375,19 @@ async fn desktop_start_google_oauth(
 
     let state_param = format!("tauri_{}", now_ms());
     let auth_url_str = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&scope={}&redirect_uri={}&prompt={}{}&response_type=token&include_granted_scopes=true&state={}",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&scope={}&redirect_uri={}&prompt={}{}&{}&include_granted_scopes=true&state={}",
         GOOGLE_CLIENT_ID,
         GOOGLE_OAUTH_SCOPE,
         GOOGLE_OAUTH_REDIRECT_URI,
         prompt_param,
         hint_clause,
+        response_clause,
         state_param
     );
     let parsed_url = tauri::Url::parse(&auth_url_str).map_err(|e| e.to_string())?;
 
     let token_arc = Arc::clone(&state.oauth_token);
+    let code_arc = Arc::clone(&state.oauth_code);
     let status_arc = Arc::clone(&state.oauth_status);
     let attempt_arc = Arc::clone(&state.oauth_attempt_id);
     let oauth_path = state.oauth_path.clone();
@@ -336,6 +414,28 @@ async fn desktop_start_google_oauth(
             save_oauth_token(&oauth_path, &tok);
             if let Ok(mut g) = token_arc.lock() {
                 *g = Some(tok);
+            }
+            if let Ok(mut st) = status_arc.lock() {
+                *st = "success".into();
+            }
+            let app_clone = app_for_nav.clone();
+            let attempt_arc_close = Arc::clone(&attempt_arc);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                if attempt_arc_close.load(Ordering::SeqCst) == my_attempt_id {
+                    if let Some(w) = app_clone.get_webview_window("google-auth") {
+                        let _ = w.close();
+                    }
+                }
+            });
+            return false;
+        }
+        if let Some(code) = extract_oauth_code(url_str) {
+            if attempt_arc.load(Ordering::SeqCst) != my_attempt_id {
+                return false;
+            }
+            if let Ok(mut c) = code_arc.lock() {
+                *c = Some(code);
             }
             if let Ok(mut st) = status_arc.lock() {
                 *st = "success".into();
@@ -387,6 +487,7 @@ async fn desktop_start_google_oauth(
     Ok(OAuthPollResponse {
         status: "pending".into(),
         access_token: None,
+        auth_code: None,
         attempt_id: Some(my_attempt_id),
     })
 }
@@ -403,6 +504,7 @@ async fn desktop_poll_google_oauth(
             return Ok(OAuthPollResponse {
                 status: "superseded".into(),
                 access_token: None,
+                auth_code: None,
                 attempt_id: Some(current_attempt),
             });
         }
@@ -416,6 +518,20 @@ async fn desktop_poll_google_oauth(
         return Ok(OAuthPollResponse {
             status: "success".into(),
             access_token: Some(tok),
+            auth_code: None,
+            attempt_id: Some(current_attempt),
+        });
+    }
+
+    let code_opt = state.oauth_code.lock().ok().and_then(|c| c.clone());
+    if let Some(code) = code_opt {
+        if let Some(w) = app.get_webview_window("google-auth") {
+            let _ = w.close();
+        }
+        return Ok(OAuthPollResponse {
+            status: "success".into(),
+            access_token: None,
+            auth_code: Some(code),
             attempt_id: Some(current_attempt),
         });
     }
@@ -437,6 +553,7 @@ async fn desktop_poll_google_oauth(
     Ok(OAuthPollResponse {
         status,
         access_token: None,
+        auth_code: None,
         attempt_id: Some(current_attempt),
     })
 }
@@ -446,6 +563,9 @@ async fn desktop_clear_google_oauth(state: tauri::State<'_, AppState>) -> Result
     state.oauth_attempt_id.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut g) = state.oauth_token.lock() {
         *g = None;
+    }
+    if let Ok(mut c) = state.oauth_code.lock() {
+        *c = None;
     }
     if let Ok(mut st) = state.oauth_status.lock() {
         *st = "idle".into();
@@ -930,6 +1050,7 @@ fn main() {
         oauth_path,
         session_path,
         oauth_token: Arc::new(Mutex::new(None)),
+        oauth_code: Arc::new(Mutex::new(None)),
         oauth_status: Arc::new(Mutex::new("idle".into())),
         oauth_attempt_id: Arc::new(AtomicU64::new(0)),
     };

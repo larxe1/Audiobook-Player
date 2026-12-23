@@ -539,6 +539,7 @@ class AudiobookApp {
     this._capacitorBackListener = null;
     this._userBackGuardHandler = null;
     this._globalInputsBound = false;
+    this._driveStatusCheckedForSession = null;
     this._destroyed = false;
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -1021,7 +1022,39 @@ class AudiobookApp {
     );
   }
 
+  _isAlwaysOnDriveEnabled() {
+    return Boolean(this.syncService?.isAlwaysOnDriveEnabled?.());
+  }
+
+  _refreshServerDriveStatusOnce({ force = false } = {}) {
+    if (
+      !this.syncService?.isAuthenticated?.() ||
+      typeof this.syncService?.fetchServerDriveStatus !== 'function'
+    ) {
+      return;
+    }
+    const sessionKey =
+      this.syncService?.session?.user?.id ||
+      this.syncService?.session?.access_token?.slice?.(-16) ||
+      this.user?.id ||
+      this.user?.email ||
+      'authenticated';
+    if (!force && this._driveStatusCheckedForSession === sessionKey) {
+      return;
+    }
+    this._driveStatusCheckedForSession = sessionKey;
+    void this.syncService
+      .fetchServerDriveStatus()
+      .then(() => {
+        if (!this._destroyed) this.render();
+      })
+      .catch(() => null);
+  }
+
   _getDriveConnectionUiState() {
+    if (this._isAlwaysOnDriveEnabled()) {
+      return 'connected';
+    }
     const rawState = this.syncService?.getGoogleDriveConnectionState?.();
     if (rawState === 'connected' || rawState === 'expired' || rawState === 'disconnected') {
       return rawState;
@@ -1914,6 +1947,7 @@ class AudiobookApp {
     let progressMap = null;
 
     if (hasCloudAuth) {
+      this._refreshServerDriveStatusOnce();
       snapshot = await this._pullCloudSnapshotUnified({ force: true });
       remoteDriveFolder = snapshot?.driveFolder || null;
       remoteBooks = Array.isArray(snapshot?.library)
@@ -4789,6 +4823,7 @@ class AudiobookApp {
         }
         await this._loadUserLibraryAndSync();
         if (this.syncService.isAuthenticated()) {
+          this._refreshServerDriveStatusOnce();
           this.syncService.connectRealtime?.();
         }
         if (this._hasCloudSyncAuth()) {
@@ -4840,6 +4875,7 @@ class AudiobookApp {
         this.syncService.needsDriveSyncReauth = false;
         this.syncService.needsDriveConsent = false;
         this.state.needsDriveSyncReauth = false;
+        this._driveStatusCheckedForSession = null;
         const token = this.syncService.getGoogleAccessToken();
         if (token) {
           this.audioEngine.setDriveAccessToken(token);
@@ -4850,6 +4886,7 @@ class AudiobookApp {
         }
         await this._loadUserLibraryAndSync();
         if (this.syncService.isAuthenticated()) {
+          this._refreshServerDriveStatusOnce();
           this.syncService.connectRealtime?.();
         }
         if (this._hasCloudSyncAuth()) {
@@ -4893,6 +4930,7 @@ class AudiobookApp {
     this._stopBackgroundSync();
     await this.syncService.signOut();
     this.user = null;
+    this._driveStatusCheckedForSession = null;
     this._saveGuestLocalMode(false);
     this.books = [];
     this.state.devices = [];
@@ -5504,8 +5542,10 @@ class AudiobookApp {
     const { autoDriveSyncEnabled, advancedSettingsExpanded, enrichingBookKey } = this.state;
     const driveStats = this._getDriveSyncedBooksStats();
     const driveUiState = this._getDriveConnectionUiState();
-    const driveStatusLabel =
-      driveUiState === 'connected'
+    const isAlwaysOnDrive = this._isAlwaysOnDriveEnabled();
+    const driveStatusLabel = isAlwaysOnDrive
+      ? 'Always-On Connected'
+      : driveUiState === 'connected'
         ? 'Connected'
         : driveUiState === 'expired'
           ? 'Reconnect Needed'
@@ -5516,6 +5556,11 @@ class AudiobookApp {
         : driveUiState === 'expired'
           ? 'bg-amber-500/15 text-amber-300 border-amber-400/35'
           : 'bg-white/5 text-[var(--text-secondary)] border-[var(--border-subtle)]';
+    const driveStatusSubtext = isAlwaysOnDrive
+      ? '<div class="text-[11px] text-[#1ed760]/90 mt-1">Refreshes automatically in the background across Windows and Android</div>'
+      : driveUiState === 'connected'
+        ? '<div class="text-[11px] text-amber-300/90 mt-1">Tap Reconnect once to enable permanent always-on Drive sync</div>'
+        : '';
     const driveConnectLabel =
       driveUiState === 'connected' || driveUiState === 'expired'
         ? 'Reconnect Google Drive'
@@ -5547,6 +5592,7 @@ class AudiobookApp {
                     <span class="text-xs font-bold text-white">Google Drive</span>
                     <span data-drive-status="${escapeHtml(driveUiState)}" class="px-2 py-0.5 rounded-full border text-[10px] font-semibold ${driveStatusBadgeCls}">${driveStatusLabel}</span>
                   </div>
+                  ${driveStatusSubtext}
                   <div class="text-[11px] text-[var(--text-secondary)] mt-0.5">Auto-Sync scans your linked Drive folder for new or removed audiobooks</div>
                 </div>
                 <button type="button" data-action="toggle-auto-drive-sync" aria-pressed="${autoDriveSyncEnabled !== false ? 'true' : 'false'}" class="btn-press px-3 py-1.5 rounded-full text-xs font-bold shrink-0 ${
@@ -6128,8 +6174,10 @@ class AudiobookApp {
     if (!open) return '';
     const driveStats = this._getDriveSyncedBooksStats();
     const driveUiState = this._getDriveConnectionUiState();
-    const driveStatusLabel =
-      driveUiState === 'connected'
+    const isAlwaysOnDrive = this._isAlwaysOnDriveEnabled();
+    const driveStatusLabel = isAlwaysOnDrive
+      ? 'Always-On Connected'
+      : driveUiState === 'connected'
         ? 'Connected'
         : driveUiState === 'expired'
           ? 'Reconnect Needed'
@@ -6140,6 +6188,11 @@ class AudiobookApp {
         : driveUiState === 'expired'
           ? 'bg-amber-500/15 text-amber-300 border-amber-400/35'
           : 'bg-white/5 text-[var(--text-secondary)] border-[var(--border-subtle)]';
+    const driveStatusSubtext = isAlwaysOnDrive
+      ? '<div class="text-[11px] text-[#1ed760]/90">Refreshes automatically in the background across Windows and Android</div>'
+      : driveUiState === 'connected'
+        ? '<div class="text-[11px] text-amber-300/90">Tap Reconnect once to enable permanent always-on Drive sync</div>'
+        : '';
     const googleBtnLabel =
       driveUiState === 'connected' || driveUiState === 'expired'
         ? 'Reconnect Google'
@@ -6159,6 +6212,7 @@ class AudiobookApp {
           </div>
 
           <form id="driveSyncForm" class="p-5 space-y-4">
+            ${driveStatusSubtext}
             <div class="space-y-1.5">
               <label for="driveFolderIdInput" class="block text-xs font-medium text-[var(--text-secondary)]">Google Drive Folder Link or ID</label>
               <input id="driveFolderIdInput" type="text" value="${escapeHtml(folderId)}" placeholder="Paste Drive folder URL or ID (blank scans all Drive)" class="w-full px-3.5 py-2.5 rounded-xl bg-white/5 border border-[var(--border-subtle)] text-xs text-white placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[#1ed760]/60" />
@@ -8036,6 +8090,7 @@ class AudiobookApp {
   _getDriveOverlaySignature() {
     const { open, folderId, token, loading, error } = this.state.driveModal;
     const driveUiState = this._getDriveConnectionUiState();
+    const isAlwaysOnDrive = this._isAlwaysOnDriveEnabled();
     const driveStats = this._getDriveSyncedBooksStats();
     return JSON.stringify({
       open: Boolean(open),
@@ -8044,6 +8099,7 @@ class AudiobookApp {
       loading: Boolean(loading),
       error: error || '',
       driveUiState,
+      isAlwaysOnDrive,
       totalDriveCount: loading ? 0 : driveStats.totalDriveCount
     });
   }

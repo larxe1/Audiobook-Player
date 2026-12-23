@@ -31,6 +31,7 @@ class AudiobookOAuthBridge(private val activity: BridgeActivity) {
         private const val DEEP_LINK_SCHEME = "com.audiobook.player"
         private const val DEEP_LINK_HOST = "oauth"
         private const val DEFAULT_PROMPT = "select_account"
+        private const val DEFAULT_CODE_PROMPT = "select_account consent"
         private const val PREFS_NAME = "audiobook_auth_prefs"
         private const val KEY_AUTH_SESSION = "auth_session_v1"
     }
@@ -106,6 +107,67 @@ class AudiobookOAuthBridge(private val activity: BridgeActivity) {
     }
 
     @JavascriptInterface
+    fun startGoogleOAuthCode(
+        clientId: String?,
+        scope: String?,
+        loginHint: String?,
+        state: String?,
+        redirectUri: String?,
+        prompt: String?
+    ) {
+        synchronized(this) {
+            pendingResultJson = null
+        }
+
+        val safeClientId = clientId?.trim().orEmpty()
+        val safeScope = scope?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_SCOPE
+        val safeRedirectUri = redirectUri?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_REDIRECT_URI
+        val safeState = state?.trim().orEmpty()
+        val safeHint = loginHint?.trim().orEmpty()
+        val safePrompt = normalizeCodePrompt(prompt)
+
+        val authUri = Uri.parse("https://accounts.google.com/o/oauth2/v2/auth")
+            .buildUpon()
+            .appendQueryParameter("client_id", safeClientId)
+            .appendQueryParameter("redirect_uri", safeRedirectUri)
+            .appendQueryParameter("response_type", "code")
+            .appendQueryParameter("access_type", "offline")
+            .appendQueryParameter("scope", safeScope)
+            .appendQueryParameter("include_granted_scopes", "true")
+            .appendQueryParameter("prompt", safePrompt)
+            .apply {
+                if (safeState.isNotEmpty()) appendQueryParameter("state", safeState)
+                if (safeHint.isNotEmpty()) appendQueryParameter("login_hint", safeHint)
+            }
+            .build()
+
+        activity.runOnUiThread {
+            try {
+                val colorParams = CustomTabColorSchemeParams.Builder()
+                    .setToolbarColor(Color.parseColor("#060911"))
+                    .build()
+                val customTabsIntent = CustomTabsIntent.Builder()
+                    .setDefaultColorSchemeParams(colorParams)
+                    .setShowTitle(true)
+                    .build()
+                customTabsIntent.launchUrl(activity, authUri)
+            } catch (_: Exception) {
+                try {
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, authUri))
+                } catch (fallbackError: Exception) {
+                    storeAndDispatchResult(
+                        accessToken = null,
+                        code = null,
+                        error = "custom_tabs_launch_failed",
+                        errorDescription = fallbackError.message,
+                        state = safeState
+                    )
+                }
+            }
+        }
+    }
+
+    @JavascriptInterface
     @Synchronized
     fun consumePendingResult(): String? {
         val result = pendingResultJson
@@ -167,28 +229,31 @@ class AudiobookOAuthBridge(private val activity: BridgeActivity) {
         parseFormEncoded(data.encodedFragment, params)
 
         val accessToken = params["access_token"]
+        val code = params["code"]
         var error = params["error"]
         var errorDescription = params["error_description"]
         val state = params["state"]
 
-        if (accessToken.isNullOrEmpty() && error.isNullOrEmpty()) {
+        if (accessToken.isNullOrEmpty() && code.isNullOrEmpty() && error.isNullOrEmpty()) {
             error = "missing_token"
-            errorDescription = "Google OAuth callback did not include an access token."
+            errorDescription = "Google OAuth callback did not include an access token or authorization code."
         }
 
         intent.data = null
-        storeAndDispatchResult(accessToken, error, errorDescription, state)
+        storeAndDispatchResult(accessToken, code, error, errorDescription, state)
         return true
     }
 
     private fun storeAndDispatchResult(
         accessToken: String?,
+        code: String? = null,
         error: String?,
         errorDescription: String?,
         state: String?
     ) {
         val json = JSONObject().apply {
             if (!accessToken.isNullOrEmpty()) put("access_token", accessToken)
+            if (!code.isNullOrEmpty()) put("code", code)
             if (!error.isNullOrEmpty()) put("error", error)
             if (!errorDescription.isNullOrEmpty()) put("error_description", errorDescription)
             if (!state.isNullOrEmpty()) put("state", state)
@@ -229,6 +294,15 @@ class AudiobookOAuthBridge(private val activity: BridgeActivity) {
         return when (normalized) {
             "select_account", "select_account consent", "consent" -> normalized
             else -> DEFAULT_PROMPT
+        }
+    }
+
+    private fun normalizeCodePrompt(prompt: String?): String {
+        val normalized = prompt?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+        val lower = normalized.lowercase()
+        return when (lower) {
+            "select_account", "select_account consent", "consent" -> lower
+            else -> DEFAULT_CODE_PROMPT
         }
     }
 

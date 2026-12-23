@@ -1,12 +1,12 @@
 {
-  "version": "1.0.25",
-  "build": 26,
+  "version": "1.0.26",
+  "build": 27,
   "minNativeBuild": 24,
   "channel": "stable",
-  "publishedAt": "2026-12-23T03:22:00Z",
+  "publishedAt": "2026-12-23T04:01:17Z",
   "manifestUrl": "https://api.github.com/repos/larxe1/Audiobook-Player/releases/latest",
   "apkDownloadUrl": "https://github.com/larxe1/Audiobook-Player/releases/latest/download/Audiobook-Player.apk",
   "exeDownloadUrl": "https://github.com/larxe1/Audiobook-Player/releases/latest/download/Audiobook-Player.exe",
   "otaBundleUrl": "https://larxe1.github.io/Audiobook-Player/",
-  "releaseNotes": "Keep the mobile mini-player visible under detail views, simplify the homepage and unified search, improve podcast tracking URL fallback and live Continue Listening presence, and keep Google Drive connect and reconnect controls visible with automatic token refresh and 401 retry."
+  "releaseNotes": "Add server-side Google Drive OAuth authorization code flow and background token refresh across Windows, Android, and Web, refresh expired Supabase JWTs before Drive token exchanges and status checks, and show an Always-On Connected badge in Settings and the Drive Sync modal with backwards-compatible fallback."
 }

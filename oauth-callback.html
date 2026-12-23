@@ -105,6 +105,7 @@
         };
 
         var access_token = getParam('access_token');
+        var code = getParam('code');
         var error = getParam('error');
         var error_description = getParam('error_description');
         var state = getParam('state');
@@ -120,7 +121,7 @@
           returnBtn.setAttribute('href', deepLink);
           returnBtn.classList.remove('hidden');
 
-          if (error && !access_token) {
+          if (error && !access_token && !code) {
             badgeEl.textContent = '!';
             badgeEl.classList.add('is-error');
             titleEl.textContent = 'Google Sign-In did not complete';
@@ -140,6 +141,7 @@
               {
                 type: 'audiobook_google_oauth',
                 access_token: access_token,
+                code: code,
                 error: error,
                 error_description: error_description,
                 state: state
@@ -149,7 +151,7 @@
           } catch (e) {}
         }
 
-        if (error && !access_token) {
+        if (error && !access_token && !code) {
           badgeEl.textContent = '!';
           badgeEl.classList.add('is-error');
           titleEl.textContent = 'Google Sign-In did not complete';

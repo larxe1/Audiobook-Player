@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { AudiobookApp } from '../src/ui/app.js';
 import { normalizeBookKey } from '../src/services/library-scanner.js';
 import * as metadataEnrichment from '../src/services/metadata-enrichment.js';
@@ -3026,6 +3027,110 @@ test('Google Drive Connect/Reconnect button stays ALWAYS visible in Settings and
     assert.ok(usedAuthHeaders.includes('Bearer fresh-tok-2'));
   } finally {
     globalThis.fetch = origFetch;
+    app?.destroy?.();
+    env.restore();
+  }
+});
+
+test('Settings Google Drive card and Drive Sync modal show Always-On Connected badge, legacy reconnect hint, and Android OAuth bridges support code flow', async () => {
+  const env = createDomEnv({ innerWidth: 390 });
+  let app = null;
+  try {
+    app = new AudiobookApp(env.rootEl);
+    app._enrichSingleBookInBackground = async () => {};
+    app._runBackgroundMetadataEnrichment = async () => {};
+    app.guestLocalMode = true;
+    app.books = [makeBook(1, { sources: ['drive'], driveFileId: 'drv-1' })];
+    app.state.activeBookKey = app.books[0].bookKey;
+
+    // 1. Always-On Connected state in Settings & Drive Sync Modal
+    app.syncService.isAlwaysOnDriveEnabled = () => true;
+    app.syncService.getGoogleAccessToken = () => '';
+    app.syncService.isGoogleTokenExpired = () => true;
+    app.state.settingsModalOpen = true;
+    app.render();
+
+    const settingsSlot = env.rootEl.querySelector('#appOverlaySettings');
+    const settingsBadge = settingsSlot.querySelector('[data-drive-status]');
+    assert.equal(settingsBadge?.dataset?.driveStatus, 'connected');
+    assert.match(settingsBadge?.textContent || '', /Always-On Connected/);
+    assert.match(
+      settingsSlot.textContent || '',
+      /Refreshes automatically in the background across Windows and Android/
+    );
+    assert.ok(settingsSlot.querySelector('[data-action="login-google"]'));
+
+    app.state.settingsModalOpen = false;
+    app.state.driveModal = {
+      open: true,
+      folderId: 'folder-abc',
+      token: '',
+      loading: false,
+      error: ''
+    };
+    app.render();
+    const driveSlot = env.rootEl.querySelector('#appOverlayDrive');
+    const driveBadge = driveSlot.querySelector('[data-drive-status]');
+    assert.equal(driveBadge?.dataset?.driveStatus, 'connected');
+    assert.match(driveBadge?.textContent || '', /Always-On Connected/);
+    assert.match(
+      driveSlot.textContent || '',
+      /Refreshes automatically in the background across Windows and Android/
+    );
+    assert.ok(driveSlot.querySelector('[data-action="login-google"]'));
+
+    // 2. Legacy 1h token connected (not always-on) shows Connected + upgrade hint in both views
+    app.syncService.isAlwaysOnDriveEnabled = () => false;
+    app.syncService.getGoogleAccessToken = () => 'legacy-valid-tok';
+    app.syncService.hasGoogleDriveToken = () => true;
+    app.syncService.isGoogleTokenExpired = () => false;
+    app.syncService.getGoogleDriveConnectionState = () => 'connected';
+    app.render();
+    assert.match(driveSlot.querySelector('[data-drive-status]')?.textContent || '', /^Connected$/);
+    assert.match(
+      driveSlot.textContent || '',
+      /Tap Reconnect once to enable permanent always-on Drive sync/
+    );
+    assert.ok(driveSlot.querySelector('[data-action="login-google"]'));
+
+    app.state.driveModal.open = false;
+    app.state.settingsModalOpen = true;
+    app.render();
+    assert.match(settingsSlot.querySelector('[data-drive-status]')?.textContent || '', /^Connected$/);
+    assert.match(
+      settingsSlot.textContent || '',
+      /Tap Reconnect once to enable permanent always-on Drive sync/
+    );
+    assert.ok(settingsSlot.querySelector('[data-action="login-google"]'));
+
+    // 3. Re-check on auth restore triggers fetchServerDriveStatus once per session
+    let statusFetchCount = 0;
+    app.syncService.isAuthenticated = () => true;
+    app.syncService.session = { user: { id: 'user-always-on' } };
+    app.syncService.fetchServerDriveStatus = async () => {
+      statusFetchCount += 1;
+      app.syncService.isAlwaysOnDriveEnabled = () => true;
+      return { ok: true, hasRefreshToken: true };
+    };
+    app._refreshServerDriveStatusOnce();
+    app._refreshServerDriveStatusOnce();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(statusFetchCount, 1, 'fetchServerDriveStatus should run once per session');
+    assert.match(settingsSlot.querySelector('[data-drive-status]')?.textContent || '', /Always-On Connected/);
+
+    // 4. Android native OAuth bridges (Java & Kotlin) support code flow while keeping legacy startGoogleOAuth
+    const javaSrc = readFileSync(new URL('../android-auto/AudiobookOAuthBridge.java', import.meta.url), 'utf8');
+    const ktSrc = readFileSync(new URL('../android-auto/AudiobookOAuthBridge.kt', import.meta.url), 'utf8');
+    for (const [label, src] of [['Java', javaSrc], ['Kotlin', ktSrc]]) {
+      assert.match(src, /startGoogleOAuthCode\s*\(/, `${label} bridge must expose startGoogleOAuthCode`);
+      assert.match(src, /startGoogleOAuth\s*\(/, `${label} bridge must preserve legacy startGoogleOAuth`);
+      assert.match(src, /"response_type",\s*"code"/, `${label} bridge must set response_type=code`);
+      assert.match(src, /"access_type",\s*"offline"/, `${label} bridge must set access_type=offline`);
+      assert.match(src, /put\("code"/, `${label} bridge must include code in dispatched JSON`);
+    }
+    assert.match(javaSrc, /public void startGoogleOAuth\(\s*String clientId,\s*String scope,\s*String loginHint,\s*String state,\s*String redirectUri\s*\)/);
+    assert.match(javaSrc, /public void startGoogleOAuth\(\s*String clientId,\s*String scope,\s*String loginHint,\s*String state,\s*String redirectUri,\s*String prompt\s*\)/);
+  } finally {
     app?.destroy?.();
     env.restore();
   }

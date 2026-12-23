@@ -1,5 +1,5 @@
-export const LOCAL_VERSION = '1.0.25';
-export const LOCAL_BUILD = 26;
+export const LOCAL_VERSION = '1.0.26';
+export const LOCAL_BUILD = 27;
 
 export const DEFAULT_MANIFEST_URL =
   'https://api.github.com/repos/larxe1/Audiobook-Player/releases/latest';

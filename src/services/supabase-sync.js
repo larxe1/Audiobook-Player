@@ -1125,6 +1125,9 @@ export class SupabaseSyncService {
       this._loadManualGoogleToken() ||
       null;
     this.googleTokenObtainedAt = Number(this.session?.googleTokenObtainedAt || 0) || 0;
+    this.hasServerDriveRefresh = Boolean(this.session?.hasServerDriveRefresh);
+    this._serverCodeFlowEnabled = null;
+    this._pendingClaimId = null;
     this._lastGoogleTokenFromRemote = false;
     this._bridgeInFlight = new Map();
     this._bridgeFailedEmails = new Set();
@@ -1393,6 +1396,7 @@ export class SupabaseSyncService {
     }
 
     this.session = session || null;
+    this.hasServerDriveRefresh = Boolean(this.session?.hasServerDriveRefresh);
 
     if (this.session) {
       if (recoveredFromBackup || !parsedLocal) {
@@ -1637,6 +1641,7 @@ export class SupabaseSyncService {
    */
   setSession(session) {
     this._saveSession(session);
+    this.hasServerDriveRefresh = Boolean(session?.hasServerDriveRefresh);
     this.googleAccessToken =
       session?.provider_token ||
       session?.googleAccessToken ||
@@ -1647,6 +1652,414 @@ export class SupabaseSyncService {
       Number.isFinite(sessionObtainedAt) && sessionObtainedAt > 0
         ? sessionObtainedAt
         : (this.googleAccessToken ? Date.now() : 0);
+  }
+
+  async _parseJsonResponse(res) {
+    if (!res) return null;
+    try {
+      if (typeof res.json === 'function') {
+        return await res.json();
+      }
+      if (typeof res.text === 'function') {
+        const text = await res.text();
+        return text ? JSON.parse(text) : null;
+      }
+    } catch {
+      // Ignore JSON parse failures
+    }
+    return null;
+  }
+
+  /**
+   * Returns true when a server-side Google Drive refresh token is active for the authenticated user.
+   * @returns {boolean}
+   */
+  isAlwaysOnDriveEnabled() {
+    return Boolean(this.hasServerDriveRefresh && this.isAuthenticated());
+  }
+
+  /**
+   * Checks whether the Supabase Edge Function has GOOGLE_OAUTH_CLIENT_SECRET configured for
+   * server-side OAuth authorization code flow. Caches `true` only so newly configured secrets
+   * take effect immediately without restarting.
+   * @returns {Promise<boolean>}
+   */
+  async isServerCodeFlowEnabled() {
+    if (this._serverCodeFlowEnabled === true) {
+      return true;
+    }
+    if (!this._isOnline() || !this.fetchImpl || !this.config?.url) {
+      return false;
+    }
+    try {
+      const res = await this._fetchWithTimeout(
+        `${this.config.url}/functions/v1/google-drive-auth`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: this.config.publishableKey,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ action: 'config' })
+        },
+        2500
+      );
+      if (!res?.ok) return false;
+      const data = await this._parseJsonResponse(res);
+      if (data?.code_flow_enabled === true) {
+        this._serverCodeFlowEnabled = true;
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async _ensureFreshSupabaseJwtIfExpiring() {
+    if (!this._isOnline() || !this.fetchImpl || !this.session?.refresh_token) {
+      return;
+    }
+    if (!this.isAuthenticated()) {
+      await this.refreshSupabaseSessionIfNeeded({ force: true }).catch(() => null);
+      return;
+    }
+    let expiresAtMs = this.session?.expires_at ? Number(this.session.expires_at) * 1000 : 0;
+    if (!expiresAtMs && typeof atob === 'function') {
+      try {
+        const parts = String(this.session.access_token || '').split('.');
+        if (parts.length === 3) {
+          const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+          expiresAtMs = payload?.exp ? Number(payload.exp) * 1000 : 0;
+        }
+      } catch {
+        expiresAtMs = 0;
+      }
+    }
+    if (expiresAtMs > 0 && Date.now() >= expiresAtMs - 60_000) {
+      await this.refreshSupabaseSessionIfNeeded().catch(() => null);
+    }
+  }
+
+  /**
+   * Exchanges a Google OAuth authorization code via the `google-drive-auth` Edge Function,
+   * keeping the Google refresh_token strictly on the server and hydrating local session state.
+   * @param {string} code
+   * @param {string} [redirectUri]
+   * @returns {Promise<{ ok: boolean, session?: object|null, profile?: object, hasRefreshToken?: boolean, claimId?: string|null, reason?: string, error?: string }>}
+   */
+  async exchangeGoogleAuthCode(
+    code,
+    redirectUri = 'https://larxe1.github.io/Audiobook-Player/oauth-callback.html'
+  ) {
+    const cleanCode = String(code || '').trim();
+    if (!cleanCode) {
+      return {
+        ok: false,
+        reason: 'missing_code',
+        error: 'Missing Google authorization code.'
+      };
+    }
+    if (!this._isOnline() || !this.fetchImpl || !this.config?.url) {
+      return {
+        ok: false,
+        reason: 'offline',
+        error: 'Unable to exchange Google authorization code while offline.'
+      };
+    }
+
+    if (this.session?.refresh_token) {
+      await this._ensureFreshSupabaseJwtIfExpiring();
+    }
+
+    const headers = {
+      apikey: this.config.publishableKey,
+      'Content-Type': 'application/json'
+    };
+    if (this.isAuthenticated() && this.session?.access_token) {
+      headers.Authorization = `Bearer ${this.session.access_token}`;
+    }
+
+    let res = null;
+    let data = null;
+    try {
+      res = await this._fetchWithTimeout(
+        `${this.config.url}/functions/v1/google-drive-auth`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            action: 'exchange',
+            code: cleanCode,
+            redirectUri
+          })
+        },
+        12000
+      );
+      data = await this._parseJsonResponse(res);
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'code_exchange_failed',
+        error: err?.message || 'Google code exchange failed.'
+      };
+    }
+
+    if (!res?.ok || !data?.ok || !data?.access_token) {
+      return {
+        ok: false,
+        reason: data?.error || 'code_exchange_failed',
+        error: data?.error_description || 'Google code exchange failed.'
+      };
+    }
+
+    const claimId = data.claim_id || null;
+    if (claimId) {
+      this._pendingClaimId = claimId;
+    }
+
+    const completed = await this.completeGoogleOAuthToken(data.access_token);
+
+    if (claimId) {
+      if (this._pendingClaimId === claimId && this.isAuthenticated()) {
+        this._pendingClaimId = null;
+        await this.claimGoogleRefreshToken(claimId).catch(() => null);
+      }
+    } else {
+      this.hasServerDriveRefresh = Boolean(data.has_refresh_token);
+      if (this.session) {
+        this._saveSession({
+          ...this.session,
+          hasServerDriveRefresh: this.hasServerDriveRefresh
+        });
+      }
+    }
+
+    return {
+      ...completed,
+      session: this.session || completed.session,
+      hasRefreshToken: Boolean(data.has_refresh_token),
+      claimId
+    };
+  }
+
+  /**
+   * Claims a pending login-screen server refresh token for the newly authenticated Supabase user.
+   * @param {string} claimId
+   * @returns {Promise<{ ok: boolean, reason?: string }>}
+   */
+  async claimGoogleRefreshToken(claimId) {
+    const cleanId = String(claimId || '').trim();
+    if (!cleanId) {
+      return { ok: false, reason: 'missing_auth_or_claim_id' };
+    }
+    if (!this._isOnline() || !this.fetchImpl || !this.config?.url) {
+      return { ok: false, reason: 'offline' };
+    }
+    if (this.session?.refresh_token) {
+      await this._ensureFreshSupabaseJwtIfExpiring();
+    }
+    if (!this.isAuthenticated()) {
+      return { ok: false, reason: 'missing_auth_or_claim_id' };
+    }
+
+    const doClaimCall = async () => {
+      const res = await this._fetchWithTimeout(
+        `${this.config.url}/functions/v1/google-drive-auth`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: this.config.publishableKey,
+            Authorization: `Bearer ${this.session.access_token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            action: 'claim',
+            claimId: cleanId
+          })
+        },
+        8000
+      );
+      const data = await this._parseJsonResponse(res);
+      return { res, data };
+    };
+
+    try {
+      let { res, data } = await doClaimCall();
+      if (
+        res?.status === 401 &&
+        (data?.error === 'invalid_authorization' || data?.error === 'missing_authorization') &&
+        this.session?.refresh_token
+      ) {
+        const prevToken = this.session.access_token;
+        const refreshed = await this._refreshAccessToken().catch(() => false);
+        if (refreshed && this.session?.access_token && this.session.access_token !== prevToken) {
+          ({ res, data } = await doClaimCall());
+        }
+      }
+      if (res?.ok && data?.ok) {
+        this.hasServerDriveRefresh = true;
+        if (this.session) {
+          this._saveSession({
+            ...this.session,
+            hasServerDriveRefresh: true
+          });
+        }
+        return { ok: true };
+      }
+      return { ok: false, reason: data?.error || 'claim_failed' };
+    } catch {
+      return { ok: false, reason: 'claim_failed' };
+    }
+  }
+
+  /**
+   * Requests a fresh Google Drive access token from the server using the stored refresh token.
+   * Never throws; clears `hasServerDriveRefresh` if the server reports `no_refresh_token` or `refresh_token_revoked`.
+   * @returns {Promise<boolean>}
+   */
+  async refreshGoogleTokenViaServer() {
+    if (!this._isOnline() || !this.fetchImpl || !this.config?.url) {
+      return false;
+    }
+    if (this.session?.refresh_token) {
+      await this._ensureFreshSupabaseJwtIfExpiring();
+    }
+    if (!this.isAuthenticated()) {
+      return false;
+    }
+
+    const doRefreshCall = async () => {
+      const res = await this._fetchWithTimeout(
+        `${this.config.url}/functions/v1/google-drive-auth`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: this.config.publishableKey,
+            Authorization: `Bearer ${this.session.access_token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ action: 'refresh' })
+        },
+        8000
+      );
+      const data = await this._parseJsonResponse(res);
+      return { res, data };
+    };
+
+    try {
+      let { res, data } = await doRefreshCall();
+      if (
+        res?.status === 401 &&
+        (data?.error === 'invalid_authorization' || data?.error === 'missing_authorization') &&
+        this.session?.refresh_token
+      ) {
+        const prevToken = this.session.access_token;
+        const refreshed = await this._refreshAccessToken().catch(() => false);
+        if (refreshed && this.session?.access_token && this.session.access_token !== prevToken) {
+          ({ res, data } = await doRefreshCall());
+        }
+      }
+
+      if (res?.status === 200 && data?.ok && data?.access_token) {
+        this.hasServerDriveRefresh = true;
+        if (this.session) {
+          this.session = { ...this.session, hasServerDriveRefresh: true };
+        }
+        this.setGoogleAccessToken(data.access_token, {
+          obtainedAt: Number(data.obtained_at) || Date.now()
+        });
+        return true;
+      }
+
+      if (
+        (res?.status === 401 || res?.status === 404) &&
+        (data?.error === 'no_refresh_token' || data?.error === 'refresh_token_revoked')
+      ) {
+        this.hasServerDriveRefresh = false;
+        if (this.session) {
+          this._saveSession({
+            ...this.session,
+            hasServerDriveRefresh: false
+          });
+        }
+        return false;
+      }
+
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Fetches server-side Google Drive refresh status for the authenticated user.
+   * @returns {Promise<{ hasRefreshToken: boolean, codeFlowEnabled: boolean, googleEmail: string|null, updatedAt: string|null }|null>}
+   */
+  async fetchServerDriveStatus() {
+    if (!this._isOnline() || !this.fetchImpl || !this.config?.url) {
+      return null;
+    }
+    if (this.session?.refresh_token) {
+      await this._ensureFreshSupabaseJwtIfExpiring();
+    }
+    if (!this.isAuthenticated()) {
+      return null;
+    }
+
+    const doStatusCall = async () => {
+      const res = await this._fetchWithTimeout(
+        `${this.config.url}/functions/v1/google-drive-auth`,
+        {
+          method: 'POST',
+          headers: {
+            apikey: this.config.publishableKey,
+            Authorization: `Bearer ${this.session.access_token}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ action: 'status' })
+        },
+        8000
+      );
+      const data = await this._parseJsonResponse(res);
+      return { res, data };
+    };
+
+    try {
+      let { res, data } = await doStatusCall();
+      if (
+        res?.status === 401 &&
+        (data?.error === 'invalid_authorization' || data?.error === 'missing_authorization') &&
+        this.session?.refresh_token
+      ) {
+        const prevToken = this.session.access_token;
+        const refreshed = await this._refreshAccessToken().catch(() => false);
+        if (refreshed && this.session?.access_token && this.session.access_token !== prevToken) {
+          ({ res, data } = await doStatusCall());
+        }
+      }
+      if (res?.ok && data?.ok) {
+        this.hasServerDriveRefresh = Boolean(data.has_refresh_token);
+        if (data.code_flow_enabled === true) {
+          this._serverCodeFlowEnabled = true;
+        }
+        if (this.session) {
+          this._saveSession({
+            ...this.session,
+            hasServerDriveRefresh: this.hasServerDriveRefresh
+          });
+        }
+        return {
+          hasRefreshToken: Boolean(data.has_refresh_token),
+          codeFlowEnabled: Boolean(data.code_flow_enabled),
+          googleEmail: data.google_email || null,
+          updatedAt: data.updated_at || null
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   _loadManualGoogleToken() {
@@ -2427,7 +2840,12 @@ export class SupabaseSyncService {
         }
       };
       this._saveSession(updated);
-      return { ok: true, session: updated, profile: this.getUserProfile() };
+      if (this._pendingClaimId) {
+        const pendingClaimId = this._pendingClaimId;
+        this._pendingClaimId = null;
+        await this.claimGoogleRefreshToken(pendingClaimId).catch(() => null);
+      }
+      return { ok: true, session: this.session || updated, profile: this.getUserProfile() };
     }
 
     const googleSession = {
@@ -2436,6 +2854,7 @@ export class SupabaseSyncService {
       googleAccessToken: cleanToken,
       googleTokenObtainedAt: tokenObtainedAt,
       auth_mode: 'google_oauth',
+      hasServerDriveRefresh: Boolean(this.hasServerDriveRefresh),
       user: {
         id: info.sub ? `google_${info.sub}` : 'google_user',
         email,
@@ -2458,6 +2877,12 @@ export class SupabaseSyncService {
         avatar_url: avatarUrl,
         picture: avatarUrl
       }).catch(() => null);
+    }
+
+    if (this._pendingClaimId && this.isAuthenticated()) {
+      const pendingClaimId = this._pendingClaimId;
+      this._pendingClaimId = null;
+      await this.claimGoogleRefreshToken(pendingClaimId).catch(() => null);
     }
 
     return { ok: true, session: this.session || googleSession, profile: this.getUserProfile() };
@@ -2521,17 +2946,36 @@ export class SupabaseSyncService {
 
     const scopes = options.scopes || DEFAULT_GOOGLE_SCOPES;
     const promptValue = options.forceConsent ? 'select_account consent' : (options.prompt || 'select_account');
+    const useCodeFlow =
+      options.useCodeFlow !== undefined
+        ? Boolean(options.useCodeFlow)
+        : (!options.silent ? await this.isServerCodeFlowEnabled().catch(() => false) : false);
+    const effectiveUseCodeFlow = Boolean(useCodeFlow && !options.silent);
 
     // 1. Native Tauri Desktop Google Sign-In Popup (opens dedicated WebviewWindow to accounts.google.com)
     const tauriInvoke = this._getTauriInvoke();
     if (!options.forceBrowserPopup && this._isTauriEnvironment() && typeof tauriInvoke === 'function') {
+      const handleTauriAuthCode = async (authCode) => {
+        const exchanged = await this.exchangeGoogleAuthCode(
+          authCode,
+          'https://larxe1.github.io/Audiobook-Player/oauth-callback.html'
+        );
+        if (!exchanged?.ok && exchanged?.reason === 'server_oauth_not_configured') {
+          return this.signInWithGooglePopup({ ...options, useCodeFlow: false });
+        }
+        return exchanged;
+      };
       try {
         const startRes = await tauriInvoke('desktop_start_google_oauth', {
           silent: Boolean(options.silent),
           loginHint: options.hint || null,
           forceRefresh: Boolean(options.forceRefresh || options.forceConsent),
-          forceConsent: Boolean(options.forceConsent)
+          forceConsent: Boolean(options.forceConsent),
+          useCodeFlow: effectiveUseCodeFlow
         });
+        if (startRes?.status === 'success' && startRes?.authCode) {
+          return await handleTauriAuthCode(startRes.authCode);
+        }
         if (startRes?.status === 'success' && startRes?.accessToken) {
           return await this.completeGoogleOAuthToken(startRes.accessToken);
         }
@@ -2561,6 +3005,9 @@ export class SupabaseSyncService {
             'desktop_poll_google_oauth',
             attemptId != null ? { attemptId } : {}
           );
+          if (pollRes?.status === 'success' && pollRes?.authCode) {
+            return await handleTauriAuthCode(pollRes.authCode);
+          }
           if (pollRes?.status === 'success' && pollRes?.accessToken) {
             return await this.completeGoogleOAuthToken(pollRes.accessToken);
           }
@@ -2612,9 +3059,20 @@ export class SupabaseSyncService {
           options.hint || '',
           {
             forceConsent: Boolean(options.forceConsent),
-            forceRefresh: Boolean(options.forceRefresh)
+            forceRefresh: Boolean(options.forceRefresh),
+            useCodeFlow: effectiveUseCodeFlow
           }
         );
+        if (androidRes?.code && !(androidRes?.access_token || androidRes?.accessToken)) {
+          const exchanged = await this.exchangeGoogleAuthCode(
+            androidRes.code,
+            'https://larxe1.github.io/Audiobook-Player/oauth-callback.html'
+          );
+          if (!exchanged?.ok && exchanged?.reason === 'server_oauth_not_configured') {
+            return this.signInWithGooglePopup({ ...options, useCodeFlow: false });
+          }
+          return exchanged;
+        }
         if (androidRes?.access_token || androidRes?.accessToken) {
           return await this.completeGoogleOAuthToken(androidRes.access_token || androidRes.accessToken);
         }
@@ -2633,7 +3091,11 @@ export class SupabaseSyncService {
     }
 
     const nativeOAuthBridge = this.windowObj?.AudiobookOAuthNative;
-    if (this._isCapacitorEnvironment() && typeof nativeOAuthBridge?.startGoogleOAuth === 'function') {
+    if (
+      this._isCapacitorEnvironment() &&
+      (typeof nativeOAuthBridge?.startGoogleOAuth === 'function' ||
+        typeof nativeOAuthBridge?.startGoogleOAuthCode === 'function')
+    ) {
       const parseNativePayload = (raw) => {
         if (!raw) return null;
         if (typeof raw === 'string') {
@@ -2646,11 +3108,19 @@ export class SupabaseSyncService {
         return typeof raw === 'object' ? raw : null;
       };
 
+      const redirectUri = 'https://larxe1.github.io/Audiobook-Player/oauth-callback.html';
       const initialPending = parseNativePayload(nativeOAuthBridge.consumePendingResult?.());
       if (initialPending?.access_token || initialPending?.accessToken) {
         return await this.completeGoogleOAuthToken(
           initialPending.access_token || initialPending.accessToken
         );
+      }
+      if (initialPending?.code) {
+        const exchanged = await this.exchangeGoogleAuthCode(initialPending.code, redirectUri);
+        if (!exchanged?.ok && exchanged?.reason === 'server_oauth_not_configured') {
+          return this.signInWithGooglePopup({ ...options, useCodeFlow: false });
+        }
+        return exchanged;
       }
 
       const randomNonce =
@@ -2658,7 +3128,6 @@ export class SupabaseSyncService {
           ? globalThis.crypto.randomUUID().replace(/-/g, '')
           : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
       const state = `android_${randomNonce}`;
-      const redirectUri = 'https://larxe1.github.io/Audiobook-Player/oauth-callback.html';
       const cancelDelayMs = Math.max(0, Number(options.androidCancelDelayMs ?? 1800));
       const doc = this.windowObj?.document || (typeof document !== 'undefined' ? document : null);
 
@@ -2733,6 +3202,18 @@ export class SupabaseSyncService {
             return;
           }
 
+          if (payload.code) {
+            settled = true;
+            cleanup();
+            const exchanged = await this.exchangeGoogleAuthCode(payload.code, redirectUri);
+            if (!exchanged?.ok && exchanged?.reason === 'server_oauth_not_configured') {
+              resolve(await this.signInWithGooglePopup({ ...options, useCodeFlow: false }));
+              return;
+            }
+            resolve(exchanged);
+            return;
+          }
+
           finish({
             ok: false,
             reason: 'android_oauth_cancelled',
@@ -2792,31 +3273,42 @@ export class SupabaseSyncService {
 
         try {
           let started;
-          try {
-            started = nativeOAuthBridge.startGoogleOAuth(
+          if (effectiveUseCodeFlow && typeof nativeOAuthBridge.startGoogleOAuthCode === 'function') {
+            started = nativeOAuthBridge.startGoogleOAuthCode(
               clientId,
               scopes,
               options.hint || '',
               state,
               redirectUri,
-              promptValue
+              'select_account consent'
             );
-          } catch (bridgeErr) {
-            const msg = String(bridgeErr?.message || bridgeErr || '');
-            if (
-              /wrong number of arguments|method not found|no such method|overload|parameter count|argument/i.test(
-                msg
-              )
-            ) {
+          } else {
+            try {
               started = nativeOAuthBridge.startGoogleOAuth(
                 clientId,
                 scopes,
                 options.hint || '',
                 state,
-                redirectUri
+                redirectUri,
+                promptValue
               );
-            } else {
-              throw bridgeErr;
+            } catch (bridgeErr) {
+              const msg = String(bridgeErr?.message || bridgeErr || '');
+              if (
+                /wrong number of arguments|method not found|no such method|overload|parameter count|argument/i.test(
+                  msg
+                )
+              ) {
+                started = nativeOAuthBridge.startGoogleOAuth(
+                  clientId,
+                  scopes,
+                  options.hint || '',
+                  state,
+                  redirectUri
+                );
+              } else {
+                throw bridgeErr;
+              }
             }
           }
           if (started === false) {
@@ -2848,15 +3340,23 @@ export class SupabaseSyncService {
 
       const origin = this.windowObj?.location?.origin || 'http://localhost';
       const pathname = this.windowObj?.location?.pathname || '/';
-      const redirectUri = options.redirectTo || `${origin}${pathname}`;
+      const baseDir = pathname.endsWith('/') ? pathname : pathname.replace(/[^/]*$/, '');
+      const defaultRedirectUri = effectiveUseCodeFlow
+        ? `${origin}${baseDir}oauth-callback.html`
+        : `${origin}${pathname}`;
+      const redirectUri = options.redirectTo || defaultRedirectUri;
+      const useCodePopup = Boolean(effectiveUseCodeFlow && redirectUri.endsWith('oauth-callback.html'));
       const authParams = new URLSearchParams({
         client_id: clientId,
         redirect_uri: redirectUri,
-        response_type: 'token',
+        response_type: useCodePopup ? 'code' : 'token',
         scope: scopes,
         include_granted_scopes: 'true',
-        prompt: promptValue
+        prompt: useCodePopup ? 'select_account consent' : promptValue
       });
+      if (useCodePopup) {
+        authParams.set('access_type', 'offline');
+      }
       if (options.hint) authParams.set('login_hint', options.hint);
       const oauthUrl = `https://accounts.google.com/o/oauth2/v2/auth?${authParams.toString()}`;
       let popup = null;
@@ -2901,6 +3401,15 @@ export class SupabaseSyncService {
           settled = true;
           cleanup();
           try { popup.close(); } catch {}
+          if (data.code && !data.access_token) {
+            const exchanged = await this.exchangeGoogleAuthCode(data.code, redirectUri);
+            if (!exchanged?.ok && exchanged?.reason === 'server_oauth_not_configured') {
+              resolve(await this.signInWithGooglePopup({ ...options, useCodeFlow: false }));
+              return;
+            }
+            resolve(exchanged);
+            return;
+          }
           if (data.access_token) {
             resolve(await this.completeGoogleOAuthToken(data.access_token));
             return;
@@ -2929,6 +3438,23 @@ export class SupabaseSyncService {
             return;
           }
           try {
+            const search = popup.location?.search || '';
+            if (search.includes('code=')) {
+              const params = new URLSearchParams(search.replace(/^\?/, ''));
+              const code = params.get('code');
+              if (code && !params.get('error')) {
+                settled = true;
+                cleanup();
+                try { popup.close(); } catch {}
+                const exchanged = await this.exchangeGoogleAuthCode(code, redirectUri);
+                if (!exchanged?.ok && exchanged?.reason === 'server_oauth_not_configured') {
+                  resolve(await this.signInWithGooglePopup({ ...options, useCodeFlow: false }));
+                  return;
+                }
+                resolve(exchanged);
+                return;
+              }
+            }
             const hash = popup.location?.hash || '';
             if (hash.includes('access_token=')) {
               settled = true;
@@ -2939,7 +3465,7 @@ export class SupabaseSyncService {
               resolve(await this.completeGoogleOAuthToken(token));
               return;
             }
-            if (hash.includes('error=')) {
+            if (hash.includes('error=') || search.includes('error=')) {
               settled = true;
               cleanup();
               try { popup.close(); } catch {}
@@ -2967,7 +3493,7 @@ export class SupabaseSyncService {
       });
     };
 
-    if (!options.forcePopup && (await this._ensureGoogleIdentityScript())) {
+    if (!effectiveUseCodeFlow && !options.forcePopup && (await this._ensureGoogleIdentityScript())) {
       const oauth2 = this.windowObj?.google?.accounts?.oauth2;
       if (oauth2?.initTokenClient) {
         return new Promise((resolve) => {
@@ -3180,6 +3706,8 @@ export class SupabaseSyncService {
     this.needsDriveConsent = false;
     this._lastLocalDeviceState = null;
     this.googleAccessToken = null;
+    this.hasServerDriveRefresh = false;
+    this._pendingClaimId = null;
     this._bridgeFailedEmails?.clear();
     this._bridgeInFlight?.clear();
     this._silentGoogleRefreshInFlight = null;
@@ -3233,6 +3761,7 @@ export class SupabaseSyncService {
       const hasDriveContext = Boolean(
         this.session?.auth_mode === 'google_oauth' ||
           currentToken ||
+          this.hasServerDriveRefresh ||
           this._hasStoredDriveFolder() ||
           this.needsDriveSyncReauth
       );
@@ -3504,10 +4033,11 @@ export class SupabaseSyncService {
     const hasDriveContext = Boolean(
       this.session?.auth_mode === 'google_oauth' ||
         this.getGoogleAccessToken() ||
+        this.hasServerDriveRefresh ||
         this._hasStoredDriveFolder() ||
         this.needsDriveSyncReauth
     );
-    if (!this._isOnline() || !this.session?.user?.email || !hasDriveContext) {
+    if (!this._isOnline() || (!this.session?.user?.email && !this.hasServerDriveRefresh) || !hasDriveContext) {
       return false;
     }
     if (this._silentGoogleRefreshInFlight) {
@@ -3521,12 +4051,21 @@ export class SupabaseSyncService {
       return false;
     }
 
-    const email = this.session.user.email;
+    const email = this.session?.user?.email || '';
     const prevToken = this.getGoogleAccessToken();
     const prevObtainedAt = Number(this.googleTokenObtainedAt || this.session?.googleTokenObtainedAt || 0);
     this._silentGoogleRefreshInFlight = (async () => {
       try {
-        // 1. Check Supabase for a fresher cross-device Google token first
+        // 1. Server-side refresh token via google-drive-auth Edge Function (highest priority)
+        if (this.isAuthenticated()) {
+          const serverOk = await this.refreshGoogleTokenViaServer().catch(() => false);
+          if (serverOk && this.getGoogleAccessToken()) {
+            this._lastSilentGoogleRefreshFailAt = 0;
+            return true;
+          }
+        }
+
+        // 2. Check Supabase for a fresher cross-device Google token
         if (this.isAuthenticated() && this.fetchImpl) {
           await this._fetchMergedDriveFolderConfig(null).catch(() => null);
           const nextToken = this.getGoogleAccessToken();
@@ -3541,7 +4080,7 @@ export class SupabaseSyncService {
           }
         }
 
-        // 2. Tauri Desktop silent WebView refresh
+        // 3. Tauri Desktop silent WebView refresh
         if (this._isTauriEnvironment()) {
           const res = await this.signInWithGooglePopup({
             silent: true,
@@ -3557,7 +4096,7 @@ export class SupabaseSyncService {
           return false;
         }
 
-        // 3. Android Capacitor native silent WebView refresh (do NOT fall through to web iframe on Capacitor)
+        // 4. Android Capacitor native silent WebView refresh (do NOT fall through to web iframe on Capacitor)
         if (this._isCapacitorEnvironment()) {
           if (typeof this.windowObj?.AudiobookOAuthNative?.startSilentGoogleOAuth === 'function') {
             const androidOk = await this._tryAndroidNativeSilentGoogleRefresh(email, 6000);
@@ -3570,7 +4109,7 @@ export class SupabaseSyncService {
           return false;
         }
 
-        // 4. Web / PWA hidden iframe fallback
+        // 5. Web / PWA hidden iframe fallback
         const iframeOk = await this._tryHiddenIframeSilentGoogleRefresh(email, 5000);
         if (iframeOk && this.getGoogleAccessToken()) {
           this._lastSilentGoogleRefreshFailAt = 0;
@@ -3596,6 +4135,7 @@ export class SupabaseSyncService {
     const hasDriveContext = Boolean(
       this.session?.auth_mode === 'google_oauth' ||
         token ||
+        this.hasServerDriveRefresh ||
         this._hasStoredDriveFolder()
     );
     if ((!token || this.isGoogleTokenExpired()) && hasDriveContext) {
